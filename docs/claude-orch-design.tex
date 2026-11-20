@@ -1,0 +1,1169 @@
+\documentclass[11pt]{article}
+
+% ---------- Packages ----------
+\usepackage[margin=1in]{geometry}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta, fit, backgrounds, calc, shapes.multipart}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{parskip}
+\usepackage{caption}
+\sloppy
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!50!black,
+  citecolor=blue!50!black,
+  urlcolor=blue!50!black,
+  pdftitle={claude-orch Design Document},
+  pdfauthor={Polar}
+}
+
+\definecolor{boxfill}{RGB}{235,242,250}
+\definecolor{boxline}{RGB}{70,110,160}
+\definecolor{actorfill}{RGB}{245,245,245}
+
+\lstdefinestyle{plain}{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  columns=fullflexible,
+  frame=single,
+  backgroundcolor=\color{boxfill!40},
+}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+
+\titleformat{\section}{\Large\bfseries}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\itshape}{\thesubsubsection}{0.6em}{}
+
+\newcommand{\docTitle}{claude-orch}
+\newcommand{\docVersion}{0.1}
+
+\setlength{\headheight}{14pt}
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0.6pt}
+\fancyhead[L]{\docTitle\ Design Document}
+\fancyhead[R]{v.\docVersion}
+\fancyfoot[L]{CSci-style Design Document}
+\fancyfoot[R]{\thepage}
+
+% ---------- UML-ish class box helper ----------
+% \classbox{name}{anchor-name}{attributes}{methods}
+\newcommand{\classbox}[4]{
+  \node[rectangle split, rectangle split parts=3, draw=boxline, thick,
+        rectangle split part fill={boxline!25,boxfill,white},
+        text width=4.1cm, font=\scriptsize, align=left, rounded corners=1pt]
+        (#2) {
+    \textbf{\centering #1}
+    \nodepart{two} #3
+    \nodepart{three} #4
+  };
+}
+
+\begin{document}
+
+% ======================================================================
+% Title Page
+% ======================================================================
+\begin{titlepage}
+\thispagestyle{empty}
+\begin{center}
+\vspace*{2cm}
+{\Huge\bfseries claude-orch}\\[0.4cm]
+{\huge Design Document}\\[2cm]
+
+\begin{tabular}{rl}
+\textbf{Authors:} & Polar (polarstingray.dev) \\[0.3cm]
+\textbf{Based on:} & \textit{Claude Code Orchestration Tool --- Requirements Document}, Draft v1 \\[0.3cm]
+\textbf{Version:} & \docVersion\ (Draft) \\[0.3cm]
+\textbf{Date:} & November 19, 2026 \\
+\end{tabular}
+
+\vfill
+
+\begin{minipage}{0.85\textwidth}
+\small\itshape
+The purpose of this document is to describe the design of \texttt{claude-orch}, a
+tool for orchestrating graphs of headless Claude Code sessions. It is written to be
+a sufficient basis for implementation on its own: a reader should be able to start
+writing the system's modules directly from the class descriptions, interfaces, and
+scenarios given here, without re-deriving decisions already made in the requirements
+document.
+\end{minipage}
+\end{center}
+\end{titlepage}
+
+\newpage
+\thispagestyle{empty}
+\tableofcontents
+\newpage
+
+% ======================================================================
+\section{Introduction}
+
+\subsection{Purpose}
+This document specifies the software design of \texttt{claude-orch}, a command-line
+tool that replaces a single human-driven Claude Code session with a long-lived
+\emph{orchestrator} process. The orchestrator decomposes a user's task into a graph
+of sub-task nodes, executes those nodes as headless Claude Code sessions, verifies
+and merges their work, and surfaces progress and approval requests to the user.
+
+The intended audience is anyone implementing, extending, or reviewing
+\texttt{claude-orch} --- starting with the author, who intends to build directly
+from this document. The layout follows a standard design-document structure: an
+overview of the system's architecture and environment, its interfaces and data
+stores, its class-level structural design, its dynamic behavior under representative
+scenarios, and its non-functional requirements.
+
+\subsection{System Overview}
+\texttt{claude-orch} is a Python command-line tool. A user invokes it with an
+initial task prompt, exactly as they would start a normal Claude Code session. Instead
+of driving that session turn by turn, the user hands control to the orchestrator,
+which:
+\begin{enumerate}[nosep]
+  \item asks a \emph{planner session} (itself a headless Claude Code invocation) to
+        decompose the task into a graph of sub-task nodes;
+  \item executes that graph one node at a time, spawning a headless Claude Code
+        subprocess per node, feeding verified outputs forward as context for later
+        nodes;
+  \item verifies each node's work both by the node's own self-report and by
+        independent checks, merges successful work into an integration branch, and
+        retries or escalates failures;
+  \item allows the graph to change at bounded checkpoints (replanning) under a
+        configurable, per-change-type approval policy; and
+  \item reports progress through a terminal UI and pushes notifications when the
+        user's attention is needed, since runs are expected to be long and often
+        unattended.
+\end{enumerate}
+The target user is a developer who wants to delegate a multi-step coding task to
+Claude Code without supervising every exchange. For now that is the author alone,
+but the tool is designed and packaged as a general-purpose, shareable CLI tool
+rather than a personal script.
+
+\subsection{Design Objectives}
+This design addresses the full functional scope of the requirements document:
+sequential headless execution of a planner-built graph; context handoff between
+nodes via on-disk artifacts; dual self-report/independent verification; bounded,
+per-change-type-governed replanning; least-privilege permissions with
+approval-gated escalation; a one-branch-per-node git strategy with automated
+conflict resolution; hard cost/budget enforcement; a TUI with push-notification
+escalation; and full crash-safe persistence/resumability.
+
+It deliberately does \emph{not} address: parallel/concurrent node execution, a web
+dashboard, multi-repository orchestration in a single run, fine-grained RBAC beyond
+least-privilege-plus-escalation, or autonomous work-seeking (the orchestrator never
+watches external systems for new work on its own). These are documented as explicit
+non-goals in Section~\ref{sec:scope} and are structured so that the areas most
+likely to grow into them later --- the git strategy and the execution loop ---
+are isolated behind narrow interfaces (Section~\ref{sec:structural}).
+
+On the non-functional side, this design addresses reliability (crash-safe
+resumability), security (default-deny permission escalation), and usability
+(the TUI/notification pairing exists specifically so an unattended run never
+silently stalls). These are detailed in Section~\ref{sec:nfr}.
+
+\subsection{References}
+\begin{itemize}[nosep]
+  \item \textit{Claude Code Orchestration Tool --- Requirements Document}, Draft v1,
+        elicited via requirements interview, November 18, 2026. This design follows
+        that document's section numbering where it is useful to cross-reference a
+        specific decision (e.g.\ ``Req.\ \S4'' refers to its Planning \& Replanning
+        section).
+  \item Claude Code CLI documentation (headless / non-interactive invocation mode,
+        \texttt{claude -p}), as the external system this tool wraps.
+\end{itemize}
+
+\subsection{Definitions, Acronyms, and Abbreviations}
+\begin{longtable}{@{}p{3.2cm}p{11.3cm}@{}}
+\toprule
+\textbf{Term} & \textbf{Definition} \\
+\midrule
+\endhead
+Orchestrator & The long-lived controller process; owns the graph, the state store,
+  the TUI, and the subprocess lifecycle for every sub-session. \\
+Node & One unit of work: one sub-agent task executed as a single headless Claude
+  Code session. \\
+Planner session & A headless Claude Code invocation whose job is to turn a task (or
+  a replanning trigger) into graph nodes/edges. \\
+Role & A short description plus system prompt the planner assigns to a node (e.g.\
+  ``implementer''); invented ad hoc, not drawn from a fixed catalog. \\
+Graph & The set of nodes and edges for the current run; mutable at bounded
+  checkpoints via \emph{replanning}. \\
+Replanning & A bounded, mid-run proposal to change the graph's structure (add/remove
+  a node, change an edge, change a role or permission tier). \\
+Permission tier & The level of tool access (e.g.\ read-only, write, shell-exec) a
+  node session is allowed. \\
+Escalation & A node session's request for a higher permission tier than its
+  default; routed through the same approval gate as replanning. \\
+Integration branch & The git branch that verified node work is merged into. \\
+TUI & Terminal user interface; the orchestrator's primary, live observability
+  surface. \\
+Self-report & The structured status and summary a node session emits about its own
+  outcome. \\
+Independent verification & Checks the orchestrator itself runs against a node's
+  output, rather than trusting the self-report. \\
+\bottomrule
+\end{longtable}
+
+% ======================================================================
+\section{Design Overview}
+
+\subsection{Introduction}
+\texttt{claude-orch} is designed as an object-oriented system organized around a
+small set of cooperating subsystems behind a single facade (the \texttt{Orchestrator}
+class, Section~\ref{sec:structural}). The architecture is a \textbf{layered,
+event-driven pipeline}: a planning layer produces a graph, an execution layer walks
+it one node at a time, a verification/permission layer gates every node's result
+and every escalation, and an observability layer (TUI + notifications) is kept in
+sync purely by subscribing to events the orchestrator publishes --- it never drives
+behavior itself.
+
+Several design patterns recur deliberately, because the requirements document
+describes several properties (reversible/logged graph changes, pluggable
+notification channels, ad hoc node roles, every mutation needing an audit trail)
+that map directly onto standard patterns:
+\begin{itemize}[nosep]
+  \item \textbf{Facade} --- \texttt{Orchestrator} is the single entry point that
+        coordinates the planning, execution, verification, permission, git, budget,
+        persistence, and observability subsystems, so no subsystem talks to another
+        directly.
+  \item \textbf{Command} --- every graph mutation is a \texttt{GraphChange} object
+        with \texttt{apply()}/\texttt{revert()}, which is exactly what ``logged and
+        revertible'' (Req.\ \S4) requires.
+  \item \textbf{State} --- a \texttt{Node}'s lifecycle (pending~$\to$~running~$\to$~
+        verifying~$\to$~success/failed/awaiting-approval) is modeled as explicit
+        states rather than a status flag with scattered conditionals.
+  \item \textbf{Strategy} --- \texttt{ApprovalPolicy} (per change type),
+        \texttt{VerificationCheck} (baseline vs.\ custom), and
+        \texttt{NotificationBackend} (desktop vs.\ webhook) are all swappable
+        strategies selected by configuration, not by code branching.
+  \item \textbf{Template Method} --- \texttt{SessionRunner} defines the fixed
+        shape of ``build a prompt, invoke the CLI, parse structured output'' once;
+        planner, worker, and conflict-resolution sessions each override only the
+        parts that differ.
+  \item \textbf{Observer} --- the \texttt{EventBus} decouples the orchestrator's
+        core loop from the TUI, the notification service, and state persistence,
+        all of which simply subscribe to run events.
+\end{itemize}
+Tooling: diagrams in this document were authored directly in \LaTeX\ (TikZ); no
+external modeling tool was used.
+
+\subsection{Environment Overview}
+\texttt{claude-orch} is a single-machine, local-first CLI tool; it is not a server
+and has no required network service of its own.
+\begin{itemize}[nosep]
+  \item \textbf{Invocation:} started from a terminal (\texttt{claude-orch run
+        "<prompt>"} or \texttt{claude-orch resume <run-id>}) and owns that terminal
+        for the life of the run via its TUI.
+  \item \textbf{Subprocess dependency:} it shells out to the \texttt{claude} CLI in
+        headless mode (\texttt{claude -p ...}) for every planner, worker, and
+        conflict-resolution session. \texttt{claude-orch} does not call the Claude
+        API directly and does not manage interactive ptys.
+  \item \textbf{Filesystem dependency:} it operates against a single local git
+        repository (the ``working codebase'' for a run) and writes its own
+        persistent state (Section~\ref{sec:data-stores}) to a local SQLite file
+        alongside it.
+  \item \textbf{Optional outbound dependency:} the notification subsystem may reach
+        out to a local desktop notifier (\texttt{notify-send} or OS equivalent) or
+        an external webhook endpoint (e.g.\ ntfy) if the user configures one.
+\end{itemize}
+The process is long-lived for the duration of a run and, per Req.\ \S3's run-level
+loop, may remain alive afterward awaiting the user's next prompt.
+
+\subsection{System Architecture}
+
+\subsubsection{Top-level subsystem structure}
+Figure~\ref{fig:toplevel} shows the eight subsystems behind the \texttt{Orchestrator}
+facade and the direction of their interaction. Solid arrows are synchronous calls;
+the dashed arrows into Observability are asynchronous events published on the
+\texttt{EventBus} --- Observability never calls back into the other subsystems.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw=boxline, thick, fill=boxfill, rounded corners=2pt, text width=2.6cm, align=center, minimum height=1.1cm, font=\small},
+  facade/.style={draw=boxline, very thick, fill=boxline!15, rounded corners=2pt, text width=3.1cm, align=center, minimum height=1.3cm, font=\bfseries\small},
+  ->, >=Stealth, thick
+]
+\node[facade] (orch) {Orchestrator\\(Facade)};
+
+\node[box, above left=1.1cm and 2.6cm of orch] (plan) {Planning};
+\node[box, above right=1.1cm and 2.6cm of orch] (exec) {Execution};
+\node[box, left=2.9cm of orch] (verify) {Verification};
+\node[box, right=2.9cm of orch] (perm) {Permissions \&\\Approval};
+\node[box, below left=1.1cm and 2.6cm of orch] (git) {Git / VCS};
+\node[box, below right=1.1cm and 2.6cm of orch] (budget) {Budget};
+\node[box, below=2.6cm of orch] (persist) {Persistence};
+\node[box, above=2.6cm of orch] (obs) {Observability\\(TUI + Notify)};
+
+\draw (orch) -- (plan);
+\draw (orch) -- (exec);
+\draw (orch) -- (verify);
+\draw (orch) -- (perm);
+\draw (orch) -- (git);
+\draw (orch) -- (budget);
+\draw (orch) -- (persist);
+\draw[dashed] (orch) -- (obs);
+\end{tikzpicture}
+\caption{Subsystems owned by the orchestrator facade.}
+\label{fig:toplevel}
+\end{figure}
+
+\subsubsection{Planning subsystem}
+\label{sssec:planning-arch}
+Owns the \texttt{Graph} and the append-only \texttt{ChangeLog}. A
+\texttt{PlannerSession} (a specialization of the Execution subsystem's
+\texttt{SessionRunner}) is invoked at run start and again whenever a replanning
+trigger fires; its output is parsed into one or more \texttt{GraphChange} Command
+objects, which are submitted to the Permissions \& Approval subsystem before being
+applied to the \texttt{Graph}.
+
+\subsubsection{Execution subsystem}
+Owns the strictly sequential main loop: pick the next runnable node (all
+dependencies satisfied), spawn a \texttt{WorkerSessionRunner} for it, and hand the
+result to Verification. Because concurrency is explicitly out of scope
+(Req.\ \S3, \S13), this subsystem has no scheduler beyond ``topological order, one
+node at a time'' --- this is the seam that would need to change first if a future
+version added parallelism.
+
+\subsubsection{Verification subsystem}
+Combines the node's self-report with a composite of \texttt{VerificationCheck}
+strategies (a fixed baseline plus planner-supplied custom checks) and produces a
+single reconciled status, flagging self-report/independent-check disagreement
+separately from an ordinary failure (Req.\ \S7).
+
+\subsubsection{Permissions \& Approval subsystem}
+A single \texttt{ApprovalGate} is the one place every human-in-the-loop decision
+passes through: replanning changes, permission escalations, retry-ceiling
+escalations, and budget-ceiling halts all become \texttt{ApprovalRequest} objects
+evaluated against a configurable, per-change-type \texttt{ApprovalPolicy} table
+(Req.\ \S4, \S6).
+
+\subsubsection{Git / VCS subsystem}
+Manages one worktree/branch per node, merges verified work into the integration
+branch, and --- on conflict --- spawns a dedicated
+\texttt{ConflictResolverSessionRunner} before ever escalating to the human
+(Req.\ \S9).
+
+\subsubsection{Budget subsystem}
+Tracks cumulative and per-node token/cost usage against configured ceilings and
+raises a hard-stop request through the same \texttt{ApprovalGate} escalation path
+used for retries (Req.\ \S10).
+
+\subsubsection{Persistence subsystem}
+A \texttt{StateStore} (SQLite-backed) is the single source of truth for everything
+that must survive an orchestrator restart: graph structure, node state/history, the
+change log, approval decisions, and the cost ledger (Req.\ \S12).
+
+\subsubsection{Observability subsystem}
+The \texttt{TUI} and \texttt{NotificationService} are pure \texttt{EventBus}
+subscribers; they render or forward events and never feed decisions back into the
+core loop except via the same \texttt{ApprovalGate} entry point a human would use
+from the TUI.
+
+\subsection{Constraints and Assumptions}
+\begin{enumerate}[nosep]
+  \item \textbf{Single working codebase per run.} The orchestrator operates on one
+        git repository; multi-repo orchestration is out of scope (Req.\ \S13), so
+        the Git/VCS subsystem assumes a single repository root for the life of a
+        run.
+  \item \textbf{Strictly sequential execution.} Only one node subprocess runs at a
+        time (Req.\ \S3). This is a deliberate design constraint, not an
+        implementation shortcut: it removes the need for concurrent-write
+        conflict resolution on the shared codebase and lets the git strategy branch
+        from a single, non-moving integration tip (Req.\ \S9). The explicit cost is
+        wall-clock run time; this tradeoff was made because v1 prioritizes
+        correctness and simplicity over throughput.
+  \item \textbf{No direct SDK/API access.} All Claude Code invocations go through
+        the headless CLI (\texttt{claude -p}) as structured-JSON subprocesses, not
+        pty-driven or SDK-driven sessions (Req.\ \S3). This constrains
+        \texttt{SessionRunner} to a subprocess-and-parse contract rather than a
+        streaming/interactive one.
+  \item \textbf{100\% local persistence.} All durable state lives in a local SQLite
+        file; there is no assumption of network availability for the system to
+        function, except for the optional webhook notification backend, whose
+        failure must never block the orchestrator's core loop.
+  \item \textbf{Response-time budget on orchestration overhead.} There is no
+        hard real-time constraint on node \emph{work} (a node may run for minutes),
+        but orchestration bookkeeping --- polling a subprocess, persisting state
+        after each node, publishing TUI events --- is assumed cheap (sub-second)
+        relative to node execution time, and the design does not optimize beyond
+        that (see Section~\ref{sec:nfr}).
+  \item \textbf{Implementation language: Python}, per Req.\ \S14, chosen for fast
+        subprocess/JSON handling and for consistency with the author's existing
+        tooling. This constrains the diagrams and interfaces in this document to a
+        Python-shaped vocabulary (e.g.\ dataclasses, ABCs) without being
+        Python-exclusive in spirit.
+  \item \textbf{Shareable-tool constraint.} Configuration (approval policy,
+        permission defaults, notification integrations) is assumed to be
+        file-based and documented for a general audience, not hardcoded to the
+        author's own machine (Req.\ \S14).
+\end{enumerate}
+
+% ======================================================================
+\section{Interfaces and Data Stores}
+
+\subsection{System Interfaces}
+
+\subsubsection{CLI Interface (user-facing)}
+The orchestrator exposes a small command surface:
+\begin{itemize}[nosep]
+  \item \texttt{claude-orch run "<prompt>" [--config PATH]} --- starts a new run:
+        creates a run record, invokes the planner, and begins execution.
+  \item \texttt{claude-orch resume <run-id>} --- reloads a persisted
+        \texttt{RunState} from the \texttt{StateStore} and continues from the last
+        committed node, per Req.\ \S12.
+  \item \texttt{claude-orch status [<run-id>]} --- prints a one-shot summary
+        (outside the live TUI) for scripting/inspection.
+  \item \texttt{claude-orch approve <approval-id> [--deny]} --- a non-interactive
+        way to resolve a pending \texttt{ApprovalRequest} from outside the TUI
+        (e.g.\ from a notification's deep link), satisfying the ``reach the user
+        even when away from the terminal'' requirement (Req.\ \S11).
+\end{itemize}
+Interaction while a run is active is primarily through the TUI, described under
+Observability (Section~\ref{sssec:tui-interface}).
+
+\subsubsection{Claude Code Subprocess Interface}
+This is the system's most important external interface: every planner, worker, and
+conflict-resolution node talks to the orchestrator through it.
+\begin{itemize}[nosep]
+  \item \textbf{Invocation:} \texttt{claude -p "<rendered prompt>" --output-format
+        json} (or equivalent headless flags), run as a child process with its
+        working directory set to the node's dedicated git worktree.
+  \item \textbf{Input contract:} a single rendered prompt string built by
+        \texttt{SessionRunner.build\_command()} from the node's role, its
+        orchestrator-crafted context summary (Section~\ref{sssec:context}), and (for
+        workers) the specific task instructions from the planner.
+  \item \textbf{Output contract:} structured JSON on stdout, minimally:
+\begin{lstlisting}[style=plain]
+{
+  "status": "success" | "failure" | "needs_input",
+  "summary": "<one paragraph, human-readable>",
+  "artifact_paths": ["<path>", ...],
+  "self_report": { "...": "role-specific structured fields" }
+}
+\end{lstlisting}
+        A non-zero process exit code or malformed JSON is treated as an
+        infrastructure failure (counts toward the retry ceiling, Req.\ \S8) distinct
+        from a self-reported \texttt{"failure"}.
+\end{itemize}
+
+\subsubsection{Context-Passing Interface}
+\label{sssec:context}
+Per Req.\ \S5, this is layered, not a single channel:
+\begin{enumerate}[nosep]
+  \item \textbf{Primary --- artifacts on disk.} Every node must write its declared
+        output (JSON result file, diff, report) under a run-scoped artifacts
+        directory; this is the authoritative record of ``what did this node
+        produce.''
+  \item \textbf{Supplementary --- orchestrator-mediated summarization.} Before
+        invoking a dependent node, the orchestrator reads the dependency's
+        artifact(s) (and fuller output if needed) and synthesizes a condensed
+        prompt section; raw transcripts are never passed node-to-node directly.
+  \item \textbf{Tertiary --- shared persistent memory.} For facts that must outlive
+        a single node (cross-run or long-lived context), nodes may read/write a
+        shared memory store, which this design treats as a candidate integration
+        point with the user's existing \texttt{shared-memory-layer} /
+        \texttt{infra-map} project rather than a new one.
+\end{enumerate}
+
+\subsubsection{Notification Interface}
+An abstract \texttt{NotificationBackend.send(message: ApprovalNotice)} interface
+(Adapter pattern) decouples the \texttt{NotificationService} from the concrete
+channel. Two backends are in scope for v1: a desktop backend
+(\texttt{notify-send}/OS equivalent) and a pluggable webhook backend (e.g.\ ntfy),
+configured in the run's config file (Req.\ \S11, \S14, \S15). A backend failure is
+caught and logged, never raised into the orchestrator's core loop.
+
+\subsubsection{Terminal UI (Observability-facing)}
+\label{sssec:tui-interface}
+The TUI is an in-process Observer of the \texttt{EventBus}; it is not a separate
+process and has no network interface. It renders: a graph view (node statuses),
+the currently running node's streaming output, a log pane, and a blocking panel for
+any pending \texttt{ApprovalRequest} (Req.\ \S11).
+
+\subsection{Data Stores}
+\label{sec:data-stores}
+Per Req.\ \S12, the orchestrator persists run state to a local SQLite database so
+that a restart can resume exactly where it left off. These tables are created and
+owned entirely by \texttt{claude-orch}; none of them represent an external data
+store.
+
+\begin{longtable}{@{}p{2.6cm}p{11.9cm}@{}}
+\toprule
+\textbf{Table} & \textbf{Purpose / key columns} \\
+\midrule
+\endhead
+\texttt{runs} & One row per run: \texttt{run\_id}, \texttt{prompt}, \texttt{status},
+  \texttt{repo\_path}, \texttt{created\_at}, \texttt{updated\_at}. \\
+\texttt{nodes} & Current graph snapshot: \texttt{node\_id}, \texttt{run\_id},
+  \texttt{role\_name}, \texttt{role\_prompt}, \texttt{permission\_tier},
+  \texttt{status}, \texttt{dependency\_ids} (JSON array), \texttt{branch\_name}. \\
+\texttt{node\_attempts} & One row per execution attempt of a node:
+  \texttt{attempt\_id}, \texttt{node\_id}, \texttt{attempt\_number},
+  \texttt{started\_at}, \texttt{ended\_at}, \texttt{self\_report} (JSON),
+  \texttt{verification\_result} (JSON), \texttt{final\_status}. \\
+\texttt{graph\_changes} & The append-only Command log (Req.\ \S4):
+  \texttt{change\_id}, \texttt{run\_id}, \texttt{change\_type}, \texttt{payload}
+  (JSON), \texttt{decision} (\texttt{auto\_applied} / \texttt{approved} /
+  \texttt{denied}), \texttt{applied\_at}, \texttt{reverted\_at} (nullable). \\
+\texttt{approvals} & Every \texttt{ApprovalRequest} regardless of kind:
+  \texttt{approval\_id}, \texttt{run\_id}, \texttt{kind} (replan / escalation /
+  retry-ceiling / budget-ceiling), \texttt{payload} (JSON), \texttt{status},
+  \texttt{resolved\_at}. \\
+\texttt{cost\_ledger} & Append-only usage entries (Req.\ \S10):
+  \texttt{entry\_id}, \texttt{run\_id}, \texttt{node\_id} (nullable for
+  run-level), \texttt{tokens}, \texttt{cost\_usd}, \texttt{recorded\_at}. \\
+\texttt{artifacts} & Index of node output artifacts on disk:
+  \texttt{artifact\_id}, \texttt{node\_id}, \texttt{path}, \texttt{kind}. \\
+\bottomrule
+\end{longtable}
+
+The \texttt{StateStore} interface (Section~\ref{sec:structural}) is the only code
+path permitted to touch these tables; no other subsystem opens the SQLite file
+directly, which keeps the schema above an implementation detail behind a narrow
+Python interface.
+
+% ======================================================================
+\section{Structural Design}
+\label{sec:structural}
+
+\subsection{Class Diagram}
+The design is split into the eight subsystems introduced in
+Section~\ref{sssec:planning-arch}. Figure~\ref{fig:cd-core} shows the core
+orchestration and planning classes; Figure~\ref{fig:cd-exec} shows execution,
+verification, and permissions; Figure~\ref{fig:cd-support} shows git, budget,
+persistence, and observability. Each box lists, top to bottom: class name, key
+attributes, key methods. Hollow-triangle arrows are inheritance/realization; plain
+arrows are association/uses, labeled with cardinality where it is not 1-to-1.
+
+\clearpage
+\begin{figure}[p]
+\centering
+\begin{tikzpicture}[>=Stealth, thick, every node/.style={font=\scriptsize}]
+\matrix[column sep=0.9cm, row sep=1.0cm] {
+  \classbox{Orchestrator}{O}{run\_id\\ graph: Graph\\ status}{start()\\ resume()\\ execute\_next\_node()} &
+  \classbox{Graph}{G}{nodes[]\\ edges[]}{add\_node()\\ topological\_next()\\ apply\_change(c)} &
+  \classbox{ChangeLog}{CL}{entries: GraphChange[]}{append(c)\\ rollback\_to(p)} \\
+  \classbox{Role}{R}{name\\ system\_prompt}{---} &
+  \classbox{Node}{N}{id\\ permission\_tier\\ status: NodeStatus}{mark\_running()\\ can\_run()} &
+  \classbox{GraphChange}{GC}{change\_type\\ payload}{apply(g)\\ revert(g)} \\
+  & \classbox{Edge}{E}{from\_id\\ to\_id}{---} &
+  \classbox{PlannerSession}{P}{(extends SessionRunner)}{propose\_initial\_graph()\\ propose\_changes(t)} \\
+};
+\draw[-{Triangle[open]}] (N.west) -- (R.east) node[midway, above, font=\tiny] {has a};
+\draw[-{Triangle[open]}] (O) -- (G) node[midway, above, font=\tiny] {owns};
+\draw[-{Triangle[open]}] (G) -- (N) node[midway, left, font=\tiny] {1..*};
+\draw[-{Triangle[open]}] (G) -- (E) node[midway, left, font=\tiny] {0..*};
+\draw[-{Triangle[open]}] (G) -- (CL) node[midway, above, font=\tiny] {owns};
+\draw[-{Triangle[open]}] (CL) -- (GC) node[midway, right, font=\tiny] {1..*};
+\draw[-{Triangle[open]}] (O) -- (P) node[midway, right, font=\tiny] {invokes};
+\draw[-{Triangle[open]}] (P) -- (GC) node[midway, right, font=\tiny] {produces};
+\end{tikzpicture}
+\caption{Core orchestration and planning classes.}
+\label{fig:cd-core}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\begin{tikzpicture}[>=Stealth, thick, every node/.style={font=\scriptsize}]
+\matrix[column sep=0.9cm, row sep=1.0cm] {
+  \classbox{SessionRunner}{SR}{role: Role\\ context}{build\_command()\\ invoke()\\ parse\_output()\\ run(context)} &
+  \classbox{SessionResult}{SRes}{status\\ summary\\ artifact\_paths}{---} &
+  \classbox{Attempt}{A}{attempt\_number\\ started\_at\\ ended\_at}{---} \\
+  \classbox{WorkerSessionRunner}{WSR}{(extends SessionRunner)}{---} &
+  \classbox{VerificationEngine}{VE}{checks: VerificationCheck[]}{verify(node, result)} &
+  \classbox{VerificationCheck}{VC}{(abstract: Strategy)}{check(node, result)} \\
+  \classbox{PermissionManager}{PM}{tier\_defaults}{default\_tier\_for(role)\\ request\_escalation(n, t)} &
+  \classbox{ApprovalGate}{AG}{policy\_table}{evaluate(change)\\ submit\_for\_approval(r)} &
+  \classbox{ApprovalPolicy}{AP}{(abstract: Strategy)}{decide(change\_type)} \\
+};
+\draw[{Triangle[open]}-] (SR.north) -- (WSR.south) node[midway, right, font=\tiny] {extends};
+\draw[-{Triangle[open]}] (SR) -- (SRes) node[midway, above, font=\tiny] {returns};
+\draw[-{Triangle[open]}] (WSR) -- (A) node[midway, below, font=\tiny] {logged as};
+\draw[-{Triangle[open]}] (A) -- (VE) node[midway, above, font=\tiny] {verified by};
+\draw[-{Triangle[open]}] (VE) -- (VC) node[midway, right, font=\tiny] {1..*};
+\draw[-{Triangle[open]}] (PM) -- (AG) node[midway, above, font=\tiny] {escalates via};
+\draw[-{Triangle[open]}] (AG) -- (AP) node[midway, right, font=\tiny] {1 per type};
+\end{tikzpicture}
+\caption{Execution, verification, and permissions classes.}
+\label{fig:cd-exec}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\begin{tikzpicture}[>=Stealth, thick, every node/.style={font=\scriptsize}]
+\matrix[column sep=0.9cm, row sep=1.0cm] {
+  \classbox{GitManager}{GM}{integration\_branch}{create\_worktree(n)\\ merge\_to\_integration(n)\\ spawn\_conflict\_resolution(n)} &
+  \classbox{Conflict\-Resolver\-Session\-Runner}{CRSR}{(extends SessionRunner)}{---} &
+  \classbox{BudgetTracker}{BT}{run\_budget\\ node\_budgets}{record\_usage(n, tok, \$)\\ check\_ceiling(n)} \\
+  \classbox{StateStore}{SS}{(abstract)}{save\_run\_state()\\ load\_run\_state(id)\\ append\_change\_log()} &
+  \classbox{SqliteStateStore}{SQSS}{db\_path}{(impl.\ of StateStore)} &
+  \classbox{CostLedger}{CLG}{entries[]}{---} \\
+  \classbox{EventBus}{EB}{subscribers[]}{subscribe(o)\\ publish(e)} &
+  \classbox{TUI}{TUI}{(Observer)}{on\_event(e)\\ render()} &
+  \classbox{NotificationService}{NS}{backends[]}{notify(request)} \\
+};
+\draw[-{Triangle[open]}] (GM) -- (CRSR) node[midway, above, font=\tiny] {spawns};
+\draw[-{Triangle[open]}] (GM) -- (BT) node[midway, above, font=\tiny] {(peer)};
+\draw[{Triangle[open]}-] (SS.north) -- (SQSS.south) node[midway, right, font=\tiny] {implements};
+\draw[-{Triangle[open]}] (BT) -- (CLG) node[midway, right, font=\tiny] {writes};
+\draw[-{Triangle[open]}] (EB) -- (TUI) node[midway, above, font=\tiny] {notifies};
+\draw[-{Triangle[open]}] (EB) -- (NS) node[midway, above, font=\tiny] {notifies};
+\end{tikzpicture}
+\caption{Git/VCS, budget, persistence, and observability classes.}
+\label{fig:cd-support}
+\end{figure}
+
+\clearpage
+\subsection{Class Descriptions}
+Classes are grouped by subsystem, matching Section~\ref{sssec:planning-arch}'s
+architecture. For each class: purpose, constraints, persistence, attributes, and
+methods. Trivial getters/setters are omitted.
+
+\subsection{Classes in the Orchestration \& Planning Subsystem}
+
+\subsubsection{Class: Orchestrator}
+\begin{itemize}[nosep]
+  \item \textbf{Purpose:} Facade and run loop; the single entry point coordinating
+        every other subsystem.
+  \item \textbf{Constraints:} exactly one instance per running process; one
+        \texttt{Orchestrator} drives exactly one \texttt{run\_id} at a time.
+  \item \textbf{Persistent:} No (transient controller; its state is reconstructed
+        from \texttt{StateStore} on \texttt{resume()}).
+\end{itemize}
+\paragraph{Attributes}
+\begin{itemize}[nosep]
+  \item \texttt{run\_id: str} --- unique identifier for this run.
+  \item \texttt{graph: Graph} --- the current task graph.
+  \item \texttt{status: RunStatus} --- one of \texttt{PLANNING}, \texttt{RUNNING},
+        \texttt{AWAITING\_APPROVAL}, \texttt{PAUSED}, \texttt{HALTED},
+        \texttt{COMPLETED}.
+\end{itemize}
+\paragraph{Methods}
+\begin{itemize}[nosep]
+  \item \texttt{start(prompt: str) -> RunId}: creates a run record, invokes
+        \texttt{PlannerSession.propose\_initial\_graph()}, persists the resulting
+        graph, and begins \texttt{execute\_next\_node()}. Pre: no active run with
+        this id. Post: run is \texttt{RUNNING} or \texttt{HALTED} if planning
+        itself fails verification.
+  \item \texttt{resume(run\_id: str) -> None}: loads \texttt{RunState} via
+        \texttt{StateStore.load\_run\_state()} and continues from the last
+        committed node. Reads: \texttt{StateStore}. Modifies: \texttt{graph},
+        \texttt{status}.
+  \item \texttt{execute\_next\_node() -> None}: the core loop step --- asks
+        \texttt{Graph.topological\_next()} for a runnable node, spawns a
+        \texttt{WorkerSessionRunner}, routes the result through
+        \texttt{VerificationEngine}, then \texttt{GitManager}, then persists.
+        Invokes/modifies most other subsystems; this is the method all sequence
+        diagrams in Section~\ref{sec:dynamic} walk through.
+  \item \texttt{request\_replan(trigger: ReplanTrigger) -> None}: invokes
+        \texttt{PlannerSession.propose\_changes()}, submits the resulting
+        \texttt{GraphChange}s to \texttt{ApprovalGate.evaluate()}, and applies
+        those that are auto-approved or come back approved.
+  \item \texttt{halt(reason: HaltReason) -> None}: pauses the graph and raises an
+        \texttt{ApprovalRequest} of kind \texttt{retry-ceiling} or
+        \texttt{budget-ceiling}. Post: \texttt{status = AWAITING\_APPROVAL} or
+        \texttt{HALTED}.
+\end{itemize}
+
+\subsubsection{Class: Graph}
+\begin{itemize}[nosep]
+  \item \textbf{Purpose:} owns the node/edge set for the current run and applies
+        mutations as logged \texttt{GraphChange} commands.
+  \item \textbf{Constraints:} must remain a DAG; \texttt{apply\_change} rejects a
+        change that would introduce a cycle.
+  \item \textbf{Persistent:} Yes, via the \texttt{nodes} table (one row snapshot
+        per node) and the \texttt{graph\_changes} table (full history).
+\end{itemize}
+\paragraph{Attributes}
+\texttt{nodes: dict[NodeId, Node]}; \texttt{edges: list[Edge]}; \texttt{change\_log:
+ChangeLog}.
+\paragraph{Methods}
+\begin{itemize}[nosep]
+  \item \texttt{add\_node(node: Node) -> None} / \texttt{remove\_node(id) -> None}.
+  \item \texttt{add\_edge(from\_id, to\_id) -> None}.
+  \item \texttt{topological\_next() -> Node | None}: returns the single next node
+        whose dependencies are all \texttt{SUCCESS}, in topological order, or
+        \texttt{None} if the graph is complete or the only runnable nodes are
+        blocked on approval. Enforces the ``strictly sequential'' constraint
+        (Section~\ref{sssec:planning-arch}) --- this is the one method that would
+        change shape if parallel execution were ever added.
+  \item \texttt{apply\_change(change: GraphChange) -> None}: calls
+        \texttt{change.apply(self)}, appends to \texttt{change\_log}. Pre: change
+        already cleared \texttt{ApprovalGate}.
+\end{itemize}
+
+\subsubsection{Class: Node}
+\begin{itemize}[nosep]
+  \item \textbf{Purpose:} models one unit of work and its lifecycle state.
+  \item \textbf{Constraints:} \texttt{status} transitions follow the State diagram
+        in Figure~\ref{fig:node-state}; illegal transitions raise.
+  \item \textbf{Persistent:} Yes (\texttt{nodes} table for current snapshot,
+        \texttt{node\_attempts} for history).
+\end{itemize}
+\paragraph{Attributes}
+\begin{itemize}[nosep]
+  \item \texttt{id: NodeId}, \texttt{role: Role}, \texttt{prompt\_template: str}.
+  \item \texttt{permission\_tier: PermissionTier} --- defaults to the least
+        permissive tier for \texttt{role} (set by \texttt{PermissionManager}).
+  \item \texttt{verification\_checks: list[VerificationCheck]} --- baseline plus any
+        planner-supplied custom checks.
+  \item \texttt{status: NodeStatus}; \texttt{attempts: list[Attempt]}.
+  \item \texttt{dependencies: list[NodeId]}, \texttt{dependents: list[NodeId]}.
+\end{itemize}
+\paragraph{Methods}
+\begin{itemize}[nosep]
+  \item \texttt{can\_run() -> bool}: true iff every dependency's status is
+        \texttt{SUCCESS} and this node's own status is \texttt{PENDING}.
+  \item \texttt{mark\_running() -> None}: \texttt{PENDING -> RUNNING}.
+  \item \texttt{record\_attempt(attempt: Attempt) -> None}: appends to
+        \texttt{attempts} and transitions \texttt{status} based on
+        \texttt{attempt.verification\_result} and the retry ceiling (constant 3,
+        configurable; Req.\ \S8).
+\end{itemize}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[>=Stealth, thick,
+  state/.style={draw=boxline, thick, fill=boxfill, rounded corners=3pt, minimum width=2.6cm, minimum height=0.9cm, align=center, font=\small}]
+\node[state] (pending) {Pending};
+\node[state, right=1.6cm of pending] (running) {Running};
+\node[state, right=1.6cm of running] (verifying) {Verifying};
+\node[state, above right=1.0cm and 1.6cm of verifying] (success) {Success};
+\node[state, below right=1.0cm and 1.6cm of verifying] (awaiting) {AwaitingApproval};
+\node[state, below=1.1cm of running] (failed) {Failed};
+
+\draw[->] (pending) -- (running);
+\draw[->] (running) -- (verifying);
+\draw[->] (verifying) -- (success) node[midway, above, sloped, font=\tiny] {checks pass};
+\draw[->] (verifying) -- (failed) node[midway, below, sloped, font=\tiny] {checks fail, retries left};
+\draw[->] (failed) -- (pending) node[midway, below, font=\tiny] {retry};
+\draw[->] (failed) -- (awaiting) node[midway, right, sloped, font=\tiny] {retries exhausted};
+\end{tikzpicture}
+\caption{Node lifecycle (State pattern). \texttt{Cancelled} (reachable from any
+state on run halt) omitted for clarity.}
+\label{fig:node-state}
+\end{figure}
+
+\subsubsection{Class: GraphChange (abstract) and subclasses}
+\begin{itemize}[nosep]
+  \item \textbf{Purpose:} Command-pattern representation of a single structural
+        graph mutation, giving every change a uniform apply/revert/log contract
+        (Req.\ \S4's ``logged and revertible'' requirement).
+  \item \textbf{Subclasses:} \texttt{AddNodeChange}, \texttt{RemoveNodeChange},
+        \texttt{ChangeEdgeChange}, \texttt{ChangeRoleChange},
+        \texttt{ChangePermissionChange} --- one per change type in the
+        per-change-type approval policy table (Section~\ref{ssec:approval-policy}).
+  \item \textbf{Persistent:} Yes, as rows in \texttt{graph\_changes}.
+\end{itemize}
+\paragraph{Methods}
+\texttt{apply(graph: Graph) -> None}; \texttt{revert(graph: Graph) -> None} (used by
+\texttt{ChangeLog.rollback\_to()}); \texttt{to\_log\_entry() -> dict} (JSON-serializable
+form for persistence).
+
+\subsubsection{Class: PlannerSession}
+\begin{itemize}[nosep]
+  \item \textbf{Purpose:} specializes \texttt{SessionRunner} to produce graph
+        structure rather than code changes.
+  \item \textbf{Constraints:} always runs at permission tier \texttt{READ\_ONLY} ---
+        a planner reasons about the task and the repository, it never edits it.
+\end{itemize}
+\paragraph{Methods}
+\texttt{propose\_initial\_graph(task\_prompt: str) -> list[Node]}; \texttt{
+propose\_changes(trigger: ReplanTrigger) -> list[GraphChange]}. Both parse the
+underlying \texttt{SessionResult.self\_report} into typed graph objects; a
+malformed planner response is treated as a planner-node failure and goes through
+the same retry/escalation path as any other node (Req.\ \S8).
+
+\subsection{Classes in the Execution, Verification \& Permissions Subsystems}
+
+\subsubsection{Class: SessionRunner (abstract)}
+\begin{itemize}[nosep]
+  \item \textbf{Purpose:} Template Method base for every headless Claude Code
+        invocation (worker, planner, conflict-resolver). Fixes the shape ---
+        build a prompt, invoke the subprocess, parse structured output --- once,
+        so the three concrete runners differ only in prompt construction and
+        result interpretation.
+  \item \textbf{Constraints:} \texttt{invoke()} must always run under the caller's
+        current \texttt{PermissionTier}; it is the single choke point where tool
+        access is actually constrained (e.g.\ via the CLI's own
+        permission/allowed-tools flags), so no concrete subclass can bypass it.
+\end{itemize}
+\paragraph{Methods}
+\begin{itemize}[nosep]
+  \item \texttt{build\_command(context: Context) -> str} (abstract/overridden):
+        renders the final prompt string.
+  \item \texttt{invoke(command: str, tier: PermissionTier) -> RawOutput}: spawns the
+        \texttt{claude -p} subprocess, applying the tier's allowed-tools
+        constraints, and captures stdout/stderr/exit code.
+  \item \texttt{parse\_output(raw: RawOutput) -> SessionResult} (abstract/
+        overridden): validates the JSON contract (Section~\ref{sssec:context});
+        malformed output yields a \texttt{SessionResult} with
+        \texttt{status = infrastructure\_failure}.
+  \item \texttt{run(context: Context) -> SessionResult}: the fixed template ---
+        calls the three methods above in order and records timing.
+\end{itemize}
+
+\subsubsection{Class: WorkerSessionRunner}
+Extends \texttt{SessionRunner}; \texttt{build\_command()} renders the node's
+\texttt{role.system\_prompt}, the orchestrator-crafted context summary from
+dependency artifacts, and the node's specific task instructions.
+
+\subsubsection{Class: VerificationEngine}
+\begin{itemize}[nosep]
+  \item \textbf{Purpose:} reconciles a node's self-report with independent checks
+        into one \texttt{VerificationResult} (Req.\ \S7).
+  \item \textbf{Persistent:} indirectly, via \texttt{node\_attempts.verification\_result}.
+\end{itemize}
+\paragraph{Attributes}
+\texttt{checks: list[VerificationCheck]} --- the baseline set (artifact-exists,
+non-empty \texttt{git diff} when a change was expected, no uncaught errors in
+logs) plus any custom checks the planner attached to this node.
+\paragraph{Methods}
+\texttt{verify(node: Node, result: SessionResult) -> VerificationResult}: runs every
+check, compares the aggregate independent outcome to
+\texttt{result.self\_report.status}, and sets
+\texttt{VerificationResult.mismatch = True} when they disagree --- this flag is
+surfaced distinctly in the TUI and is not treated as an ordinary failure
+(Req.\ \S7).
+
+\subsubsection{Class: VerificationCheck (abstract Strategy) and subclasses}
+\texttt{check(node, result) -> CheckOutcome}. Baseline subclasses:
+\texttt{ArtifactExistsCheck}, \texttt{GitDiffNonEmptyCheck},
+\texttt{NoUncaughtErrorsCheck}. \texttt{CustomCheck} wraps a planner-defined shell
+command or test invocation (e.g.\ ``tests in \texttt{tests/foo} pass'') and reports
+pass/fail from its exit code.
+
+\subsubsection{Class: PermissionManager}
+\texttt{default\_tier\_for(role: Role) -> PermissionTier}: always returns the lowest
+tier (\texttt{READ\_ONLY}) for an ad hoc role, per the least-privilege default
+(Req.\ \S6) --- there is deliberately no role-to-tier lookup table, since roles are
+invented per task. \texttt{request\_escalation(node, requested\_tier) ->
+ApprovalRequest}: builds an escalation request and hands it to
+\texttt{ApprovalGate}; this is the only way a node's effective tier can increase.
+
+\subsubsection{Class: ApprovalGate}
+\label{ssec:approval-policy}
+\begin{itemize}[nosep]
+  \item \textbf{Purpose:} single choke point for every human-in-the-loop decision
+        (Req.\ \S4, \S6, \S8, \S10): graph changes, permission escalations,
+        retry-ceiling halts, and budget-ceiling halts are all represented as
+        \texttt{ApprovalRequest}s evaluated here.
+  \item \textbf{Persistent:} Yes, via the \texttt{approvals} table.
+\end{itemize}
+\paragraph{Attributes}
+\texttt{policy\_table: dict[ChangeType, ApprovalPolicy]} --- loaded from the run's
+config file. Default policy for v1 (an open question the requirements document left
+for implementation, Req.\ \S15, resolved here): \texttt{AddNodeChange} and
+\texttt{ChangeEdgeChange} auto-apply (low blast radius, fully reversible);
+\texttt{RemoveNodeChange}, \texttt{ChangeRoleChange}, and
+\texttt{ChangePermissionChange} require approval (higher blast radius or a direct
+security-relevant change); permission \emph{escalation} requests always require
+approval regardless of tier requested.
+\paragraph{Methods}
+\texttt{evaluate(change: GraphChange) -> Decision}: looks up
+\texttt{policy\_table[change.change\_type].decide()}; returns
+\texttt{AUTO\_APPLY} or \texttt{REQUIRE\_APPROVAL}. \texttt{submit\_for\_approval(
+request: ApprovalRequest) -> None}: persists the request, publishes an
+\texttt{ApprovalRequested} event (picked up by \texttt{TUI} and
+\texttt{NotificationService}). \texttt{on\_user\_decision(request\_id, decision) ->
+None}: resolves the request (via CLI \texttt{approve} command or TUI keypress) and
+publishes an \texttt{ApprovalResolved} event that \texttt{Orchestrator} is itself
+subscribed to, to un-pause the run loop.
+
+\subsection{Classes in the Git, Budget, Persistence \& Observability Subsystems}
+
+\subsubsection{Class: GitManager}
+\texttt{create\_worktree(node: Node) -> WorktreePath}: branches a new
+\texttt{node/\{id\}} branch from the current integration-branch tip. \texttt{
+merge\_to\_integration(node: Node) -> MergeResult}: fast-forwards or merges after
+verification passes (Req.\ \S9). \texttt{spawn\_conflict\_resolution(node: Node) ->
+SessionResult}: on a non-trivial merge, runs a \texttt{ConflictResolverSessionRunner}
+scoped to just that conflict; only if \emph{that} session itself reports failure
+does \texttt{GitManager} raise an \texttt{ApprovalRequest} escalation.
+
+\subsubsection{Class: BudgetTracker}
+\texttt{record\_usage(node: Node, tokens: int, cost\_usd: float) -> None}: appends to
+\texttt{CostLedger} and updates both the node-level and run-level running totals.
+\texttt{check\_ceiling(node: Node) -> bool}: called after every subprocess
+invocation; if either ceiling is exceeded, triggers
+\texttt{Orchestrator.halt(BudgetCeilingReached)}, sharing the exact
+escalation/notification path used for retry-ceiling halts (Req.\ \S10, \S8).
+
+\subsubsection{Class: StateStore (abstract) / SqliteStateStore}
+\texttt{save\_run\_state()}, \texttt{load\_run\_state(run\_id)},
+\texttt{append\_change\_log(change)}, \texttt{append\_cost\_entry(entry)}: the
+narrow interface every other subsystem is restricted to (Section~\ref{sec:data-stores}).
+\texttt{SqliteStateStore} is the only implementation in v1; the abstract base exists
+so a future version could add a different backend without touching callers.
+
+\subsubsection{Class: EventBus, TUI, NotificationService}
+\texttt{EventBus.publish(event)} fans an event out to every subscribed
+\texttt{Observer} synchronously but defensively (a subscriber exception is caught
+and logged, never propagated back into the orchestrator loop). \texttt{TUI} renders
+the dashboard described in Section~\ref{sssec:tui-interface}.
+\texttt{NotificationService.notify(request: ApprovalRequest)} fans the same event
+out to every configured \texttt{NotificationBackend} (desktop, webhook), satisfying
+the ``silence at the terminal must not mean silence to the user'' requirement
+(Req.\ \S11).
+
+% ======================================================================
+\section{Dynamic Model}
+\label{sec:dynamic}
+
+\subsection{Scenarios}
+Each scenario below is drawn as a simplified sequence diagram: lifelines across the
+top, time flowing downward, solid arrows for calls, dashed for returns/events.
+
+\subsubsection{Scenario 1: Normal node execution}
+The common case: a runnable node executes, verifies cleanly, and merges.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[>=Stealth, thick, font=\scriptsize]
+\def\lifelines{Orchestrator/O, WorkerSessionRunner/WSR, VerificationEngine/VE, GitManager/GM, StateStore/SS, EventBus/EB}
+\foreach \name/\id [count=\i] in \lifelines {
+  \node[draw=boxline, fill=boxfill, rounded corners=1pt, minimum width=2.1cm, minimum height=0.6cm, align=center] (\id) at (\i*2.3, 0) {\name};
+  \draw[dashed, gray] (\id.south) -- ++(0,-7.2);
+}
+\newcommand{\call}[4]{\draw[->] (#1.south |- 0,#3) -- (#2.south |- 0,#3) node[midway, above, font=\tiny] {#4};}
+\newcommand{\ret}[4]{\draw[dashed,->] (#1.south |- 0,#3) -- (#2.south |- 0,#3) node[midway, above, font=\tiny] {#4};}
+
+\call{O}{WSR}{-0.6}{run(context)}
+\call{WSR}{WSR}{-1.1}{invoke claude -p}
+\ret{WSR}{O}{-1.6}{SessionResult}
+\call{O}{VE}{-2.1}{verify(node, result)}
+\ret{VE}{O}{-2.6}{VerificationResult (pass)}
+\call{O}{GM}{-3.1}{merge\_to\_integration(node)}
+\ret{GM}{O}{-3.6}{MergeResult (clean)}
+\call{O}{SS}{-4.1}{save\_run\_state()}
+\call{O}{EB}{-4.6}{publish(NodeSucceeded)}
+\ret{EB}{O}{-5.1}{(fanned out to TUI/Notify)}
+\end{tikzpicture}
+\caption{Happy-path execution of a single node.}
+\end{figure}
+
+\subsubsection{Scenario 2: Node failure, retry, and escalation}
+A node fails verification, is retried up to the configured ceiling, then the whole
+graph pauses and escalates (Req.\ \S8).
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[>=Stealth, thick, font=\scriptsize]
+\def\lifelines{Orchestrator/O, WorkerSessionRunner/WSR, VerificationEngine/VE, ApprovalGate/AG, NotificationService/NS}
+\foreach \name/\id [count=\i] in \lifelines {
+  \node[draw=boxline, fill=boxfill, rounded corners=1pt, minimum width=2.1cm, minimum height=0.6cm, align=center] (\id) at (\i*2.6, 0) {\name};
+  \draw[dashed, gray] (\id.south) -- ++(0,-7.4);
+}
+\newcommand{\call}[4]{\draw[->] (#1.south |- 0,#3) -- (#2.south |- 0,#3) node[midway, above, font=\tiny] {#4};}
+\newcommand{\ret}[4]{\draw[dashed,->] (#1.south |- 0,#3) -- (#2.south |- 0,#3) node[midway, above, font=\tiny] {#4};}
+
+\call{O}{WSR}{-0.6}{run(context)  [attempt 1]}
+\ret{WSR}{O}{-1.1}{SessionResult}
+\call{O}{VE}{-1.6}{verify(...)}
+\ret{VE}{O}{-2.1}{VerificationResult (fail)}
+\node[font=\tiny, align=left] at (6.3,-2.5) {record\_attempt(); retries\_used $<$ 3 $\Rightarrow$ status = PENDING};
+\call{O}{WSR}{-3.0}{run(context)  [attempt 2, 3 ...]}
+\ret{WSR}{O}{-3.5}{SessionResult (still failing)}
+\node[font=\tiny, align=left] at (6.3,-3.9) {retries\_used = 3 $\Rightarrow$ halt(RetryCeilingReached)};
+\call{O}{AG}{-4.6}{submit\_for\_approval(request)}
+\call{AG}{NS}{-5.2}{(EventBus) ApprovalRequested}
+\ret{NS}{AG}{-5.7}{push sent (desktop/webhook)}
+\node[font=\tiny, align=left] at (6.3,-6.2) {graph status = AWAITING\_APPROVAL (blocks on human decision)};
+\end{tikzpicture}
+\caption{Retry exhaustion leading to escalation.}
+\end{figure}
+
+\subsubsection{Scenario 3: Merge conflict resolution}
+Per Req.\ \S9: a conflict is handled by a dedicated session before ever reaching the
+human.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[>=Stealth, thick, font=\scriptsize]
+\def\lifelines{Orchestrator/O, GitManager/GM, ConflictResolverSessionRunner/CRSR, ApprovalGate/AG}
+\foreach \name/\id [count=\i] in \lifelines {
+  \node[draw=boxline, fill=boxfill, rounded corners=1pt, minimum width=2.7cm, minimum height=0.6cm, align=center] (\id) at (\i*3.0, 0) {\name};
+  \draw[dashed, gray] (\id.south) -- ++(0,-6.2);
+}
+\newcommand{\call}[4]{\draw[->] (#1.south |- 0,#3) -- (#2.south |- 0,#3) node[midway, above, font=\tiny] {#4};}
+\newcommand{\ret}[4]{\draw[dashed,->] (#1.south |- 0,#3) -- (#2.south |- 0,#3) node[midway, above, font=\tiny] {#4};}
+
+\call{O}{GM}{-0.6}{merge\_to\_integration(node)}
+\ret{GM}{O}{-1.1}{MergeResult (conflict)}
+\call{O}{GM}{-1.6}{spawn\_conflict\_resolution(node)}
+\call{GM}{CRSR}{-2.1}{run(conflict\_context)}
+\ret{CRSR}{GM}{-2.6}{SessionResult}
+\node[font=\tiny, align=left] at (7.0,-3.1) {if resolved: re-attempt merge, continue Scenario 1};
+\call{GM}{AG}{-3.9}{submit\_for\_approval(request)  [only if resolver itself fails]}
+\node[font=\tiny, align=left] at (7.0,-4.4) {else: escalate exactly as in Scenario 2};
+\end{tikzpicture}
+\caption{Merge-conflict handling via a dedicated resolver session.}
+\end{figure}
+
+\subsubsection{Scenario 4: Bounded replanning with mixed approval outcomes}
+Shows the per-change-type policy: one change auto-applies, another requires human
+approval (Req.\ \S4).
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[>=Stealth, thick, font=\scriptsize]
+\def\lifelines{Orchestrator/O, PlannerSession/P, ApprovalGate/AG, Graph/G}
+\foreach \name/\id [count=\i] in \lifelines {
+  \node[draw=boxline, fill=boxfill, rounded corners=1pt, minimum width=2.4cm, minimum height=0.6cm, align=center] (\id) at (\i*2.8, 0) {\name};
+  \draw[dashed, gray] (\id.south) -- ++(0,-7.0);
+}
+\newcommand{\call}[4]{\draw[->] (#1.south |- 0,#3) -- (#2.south |- 0,#3) node[midway, above, font=\tiny] {#4};}
+\newcommand{\ret}[4]{\draw[dashed,->] (#1.south |- 0,#3) -- (#2.south |- 0,#3) node[midway, above, font=\tiny] {#4};}
+
+\call{O}{P}{-0.6}{propose\_changes(trigger)}
+\ret{P}{O}{-1.1}{[AddNodeChange, RemoveNodeChange]}
+\call{O}{AG}{-1.6}{evaluate(AddNodeChange)}
+\ret{AG}{O}{-2.1}{AUTO\_APPLY}
+\call{O}{G}{-2.6}{apply\_change(AddNodeChange)}
+\call{O}{AG}{-3.3}{evaluate(RemoveNodeChange)}
+\ret{AG}{O}{-3.8}{REQUIRE\_APPROVAL}
+\call{O}{AG}{-4.3}{submit\_for\_approval(request)}
+\node[font=\tiny, align=left] at (6.4,-4.8) {(TUI/notification fan-out as in Scenario 2)};
+\ret{AG}{O}{-5.5}{ApprovalResolved(approved)}
+\call{O}{G}{-6.0}{apply\_change(RemoveNodeChange)}
+\end{tikzpicture}
+\caption{A replanning round with one auto-applied and one human-gated change.}
+\end{figure}
+
+\subsubsection{Scenario 5: Orchestrator restart and resume}
+Demonstrates full persistence/resumability (Req.\ \S12).
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[>=Stealth, thick, font=\scriptsize]
+\def\lifelines{User/U, Orchestrator/O, StateStore/SS, Graph/G}
+\foreach \name/\id [count=\i] in \lifelines {
+  \node[draw=boxline, fill=actorfill, rounded corners=1pt, minimum width=2.2cm, minimum height=0.6cm, align=center] (\id) at (\i*2.5, 0) {\name};
+  \draw[dashed, gray] (\id.south) -- ++(0,-5.0);
+}
+\newcommand{\call}[4]{\draw[->] (#1.south |- 0,#3) -- (#2.south |- 0,#3) node[midway, above, font=\tiny] {#4};}
+\newcommand{\ret}[4]{\draw[dashed,->] (#1.south |- 0,#3) -- (#2.south |- 0,#3) node[midway, above, font=\tiny] {#4};}
+
+\node[font=\tiny] at (6.5,-0.3) {(process crashes / is killed mid-run; SQLite state up to the last commit survives)};
+\call{U}{O}{-0.9}{claude-orch resume \textless run-id\textgreater}
+\call{O}{SS}{-1.4}{load\_run\_state(run\_id)}
+\ret{SS}{O}{-1.9}{RunState (graph, attempts, change log, cost ledger)}
+\call{O}{G}{-2.4}{rehydrate(RunState)}
+\node[font=\tiny, align=left] at (6.5,-2.9) {status recomputed from persisted node statuses; no node re-run if already SUCCESS};
+\call{O}{O}{-3.6}{execute\_next\_node()}
+\node[font=\tiny] at (6.5,-4.1) {run continues exactly as in Scenario 1 from the first non-terminal node};
+\end{tikzpicture}
+\caption{Resuming a run after an orchestrator restart.}
+\end{figure}
+
+% ======================================================================
+\section{Non-functional requirements}
+\label{sec:nfr}
+
+\begin{itemize}
+  \item \textbf{Reliability / crash safety.} Every state transition that matters for
+        resumability (node status change, graph change, approval resolution, cost
+        entry) is persisted to \texttt{StateStore} \emph{before} the orchestrator
+        acts on its consequence, so that a crash at any point leaves the SQLite
+        database consistent with ``work completed so far,'' never ahead of it
+        (Req.\ \S12). \texttt{resume()} must never re-run a node already recorded
+        as \texttt{SUCCESS}.
+  \item \textbf{Security --- least privilege by default.} Every ad hoc node starts
+        at \texttt{PermissionTier.READ\_ONLY}; write or shell-execution access is
+        only ever granted through \texttt{PermissionManager.request\_escalation()},
+        which always routes through \texttt{ApprovalGate} (Req.\ \S6). No code path
+        may set a node's effective tier directly.
+  \item \textbf{Security --- local-only secrets.} The orchestrator stores no
+        credentials of its own; it relies on the \texttt{claude} CLI's own
+        authentication. Webhook notification endpoints are read from local config,
+        never logged in plaintext in the \texttt{cost\_ledger} or TUI output.
+  \item \textbf{Usability --- unattended-run visibility.} Any event that blocks
+        run progress (approval, escalation, retry-ceiling halt, budget-ceiling
+        halt) must reach the user through \emph{both} the TUI and an external
+        notification channel; a backend failure in \texttt{NotificationService} is
+        caught and logged, never allowed to silently suppress the TUI side
+        (Req.\ \S11).
+  \item \textbf{Usability --- actionable failure context.} An escalation
+        (\texttt{halt()}) always carries what was attempted, what failed, and why
+        (Req.\ \S8) --- i.e.\ \texttt{ApprovalRequest.payload} for a retry-ceiling
+        halt must include the full \texttt{Attempt} history for that node, not just
+        a final status code.
+  \item \textbf{Performance --- orchestration overhead.} Bookkeeping between node
+        executions (persisting state, evaluating verification checks, publishing
+        events) is expected to complete in well under one second; this is not
+        load-bearing for correctness (node work itself may take minutes) but keeps
+        the TUI responsive and keeps retries from compounding orchestration latency.
+  \item \textbf{Maintainability / extensibility.} Three seams are deliberately
+        narrow interfaces so they can change independently: \texttt{StateStore}
+        (swap persistence backend), \texttt{NotificationBackend} (add a channel),
+        and \texttt{Graph.topological\_next()} (the one method a future parallel
+        scheduler would replace). No other subsystem should need to change to
+        support those extensions.
+  \item \textbf{Portability.} Pure Python 3.x with SQLite (standard library) and a
+        subprocess call to the \texttt{claude} CLI; no OS-specific code outside the
+        desktop notification backend, which is itself isolated behind the
+        \texttt{NotificationBackend} interface.
+  \item \textbf{Configurability (shareable-tool requirement).} Approval policy,
+        permission defaults, retry ceiling, budget ceilings, and notification
+        backends are all read from a user-editable config file at run start, not
+        hardcoded, per Req.\ \S14.
+\end{itemize}
+
+% ======================================================================
+\section{Supplementary Documentation}
+
+\subsection{Design decisions resolved from the requirements document's open
+questions}
+The requirements document (Req.\ \S15) deliberately left several decisions for the
+design phase. This document resolves them as follows:
+\begin{itemize}[nosep]
+  \item \textbf{Default per-change-type approval policy}
+        (Section~\ref{ssec:approval-policy}): auto-apply for \texttt{AddNodeChange}
+        and \texttt{ChangeEdgeChange}; require approval for \texttt{RemoveNodeChange},
+        \texttt{ChangeRoleChange}, \texttt{ChangePermissionChange}, and all
+        permission escalations.
+  \item \textbf{State-store schema} (Section~\ref{sec:data-stores}): SQLite, with
+        the seven tables listed there, chosen over a flat JSON file because the
+        change log, approvals, and cost ledger are all naturally append-only and
+        benefit from simple indexed queries (e.g.\ ``all unresolved approvals for
+        run X'') that a JSON file would require re-parsing to answer.
+  \item \textbf{Generic baseline verification checks} (Section~\ref{ssec:approval-policy}
+        and Section~\ref{sec:structural}'s Verification subsystem): artifact-exists,
+        non-empty \texttt{git diff} when a change was expected, and no uncaught
+        errors in the session's logs.
+  \item \textbf{Notification integrations to ship} (Section~\ref{sssec:tui-interface}):
+        a desktop backend (\texttt{notify-send}/OS equivalent) and one pluggable
+        webhook backend (e.g.\ ntfy), behind the common
+        \texttt{NotificationBackend} interface.
+  \item \textbf{Per-node vs.\ run-level cost budgets}: both are tracked
+        independently by \texttt{BudgetTracker}; exceeding \emph{either} one
+        triggers the same \texttt{halt()} escalation path. Per-node budget
+        defaults are left as a configuration value with no built-in default,
+        since reasonable per-node cost varies enormously by role; only the
+        run-level ceiling is required to be set for a run to start.
+\end{itemize}
+
+\subsection{Non-goals (scope boundaries carried from the requirements document)}
+\label{sec:scope}
+Explicitly out of scope for this design, matching Req.\ \S13: parallel/concurrent
+node execution; a web dashboard or any browser-based visualization; multi-repo
+orchestration in a single run; RBAC beyond the least-privilege-plus-escalation
+model; and the orchestrator autonomously watching external systems for new work.
+Section~\ref{sec:nfr}'s maintainability discussion notes the specific seams
+(\texttt{Graph.topological\_next()}, \texttt{StateStore}) that were kept narrow
+specifically so a future version could revisit these without a redesign.
+
+\end{document}

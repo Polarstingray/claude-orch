@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+.claude-orch/
+.out-of-code-insights/
+.qodo/
+uv.lock.bak
