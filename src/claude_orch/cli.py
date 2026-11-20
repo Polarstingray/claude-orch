@@ -1,0 +1,253 @@
+"""claude-orch command-line entry point: run / resume / status / approve."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import threading
+from pathlib import Path
+from typing import Callable
+
+from . import __version__
+from . import config as cfgmod
+from .events import ApprovalRequested, Event, LogLine, RunHalted, SessionOutput
+from .persistence import RunNotFound, SqliteStateStore
+
+
+def _setup_logging(cfg: cfgmod.Config, verbose: bool) -> None:
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        filename=str(cfg.state_dir / "claude-orch.log"),
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+
+def _load_config(args: argparse.Namespace) -> cfgmod.Config:
+    repo = Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd()
+    cfg = cfgmod.load(getattr(args, "config", None), repo_path=repo)
+    if getattr(args, "budget", None) is not None:
+        cfg.budget.run_ceiling_usd = args.budget
+    return cfg
+
+
+def _console_observer(cfg: cfgmod.Config) -> Callable[[Event], None]:
+    def show(event: Event) -> None:
+        if isinstance(event, LogLine):
+            print(f"[{event.level}] {event.message}", flush=True)
+        elif isinstance(event, SessionOutput):
+            for line in event.text.splitlines():
+                print(f"    {event.node_id} | {line}", flush=True)
+        elif isinstance(event, ApprovalRequested):
+            print(f"\n*** APPROVAL REQUIRED ({event.kind}): {event.title}", flush=True)
+            print(json.dumps({k: v for k, v in event.payload.items() if k != "attempts"}, indent=2,
+                             default=str)[:3000])
+            print(f"    approve: claude-orch approve {event.approval_id} --repo {cfg.repo_path}")
+            print(f"    deny:    claude-orch approve {event.approval_id} --deny --repo {cfg.repo_path}\n",
+                  flush=True)
+        elif isinstance(event, RunHalted):
+            print(f"[halt] {event.reason}", flush=True)
+    return show
+
+
+def _drive(cfg: cfgmod.Config, args: argparse.Namespace, action: Callable[["Orchestrator"], object]) -> int:  # noqa: F821
+    from .observability import NotificationService, backends_from_config
+    from .orchestrator import Orchestrator
+
+    _setup_logging(cfg, args.verbose)
+    orch = Orchestrator(cfg)
+    NotificationService(backends_from_config(cfg.notifications), orch.bus, cfg.repo_path)
+
+    if args.no_tui:
+        orch.bus.subscribe(_console_observer(cfg))
+        try:
+            action(orch)
+        except KeyboardInterrupt:
+            orch.stop()
+            print("\ninterrupted; resume with: claude-orch resume", orch.run.run_id if orch.run else "")
+            return 130
+    else:
+        from .observability.tui import OrchApp
+
+        app = OrchApp(orch, lambda: action(orch))
+        app.run()
+        orch.stop()
+        t = app.thread
+        if t is not None and t.is_alive():
+            print("waiting for the current session to reach a safe point (Ctrl-C to abort)…", flush=True)
+            try:
+                t.join()
+            except KeyboardInterrupt:
+                print("aborted; the run can be resumed later.")
+                return 130
+        if app.error is not None:
+            print(f"error: {type(app.error).__name__}: {app.error}", file=sys.stderr)
+            return 1
+
+    run = orch.run
+    if run is None:
+        return 1
+    print(f"run {run.run_id}: {run.status}")
+    if run.integration_branch:
+        print(f"integration branch: {run.integration_branch}")
+    if run.status in ("paused", "halted", "awaiting_approval"):
+        print(f"continue with: claude-orch resume {run.run_id}")
+    return 0 if run.status == "completed" else 2
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cfg = _load_config(args)
+    try:
+        cfg.require_runnable()
+    except cfgmod.ConfigError as e:
+        print(f"error: {e} (set it in claude-orch.toml or pass --budget)", file=sys.stderr)
+        return 2
+    return _drive(cfg, args, lambda o: o.start(args.prompt))
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    cfg = _load_config(args)
+    store = SqliteStateStore(cfg.db_path)
+    try:
+        store.get_run(args.run_id)
+    except RunNotFound:
+        print(f"error: no run {args.run_id} in {cfg.db_path}", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+    return _drive(cfg, args, lambda o: o.resume(args.run_id))
+
+
+def _open_store(args: argparse.Namespace) -> SqliteStateStore | None:
+    cfg = _load_config(args)
+    if not cfg.db_path.exists():
+        print(f"no claude-orch state found at {cfg.db_path}", file=sys.stderr)
+        return None
+    return SqliteStateStore(cfg.db_path)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    store = _open_store(args)
+    if store is None:
+        return 2
+    try:
+        if not args.run_id:
+            runs = store.list_runs()
+            if args.json:
+                print(json.dumps([r.__dict__ for r in runs], indent=2))
+                return 0
+            for r in runs:
+                pending = len(store.list_pending_approvals(r.run_id))
+                flag = f"  ({pending} pending approval(s))" if pending else ""
+                print(f"{r.run_id}  {r.status:<18} {r.created_at[:19]}  {r.prompt[:60]!r}{flag}")
+            if not runs:
+                print("no runs yet")
+            return 0
+        try:
+            st = store.load_run_state(args.run_id)
+        except RunNotFound:
+            print(f"no run {args.run_id}", file=sys.stderr)
+            return 2
+        cost = sum(c.cost_usd for c in st.costs)
+        tokens = sum(c.tokens for c in st.costs)
+        pending = [a for a in st.approvals if a.status == "pending"]
+        if args.json:
+            print(json.dumps({
+                "run": st.run.__dict__, "nodes": [n.__dict__ for n in st.nodes],
+                "cost_usd": cost, "tokens": tokens, "pending_approvals": [a.__dict__ for a in pending],
+            }, indent=2, default=str))
+            return 0
+        r = st.run
+        print(f"run {r.run_id}  [{r.status}]  branch {r.integration_branch}")
+        print(f"prompt: {r.prompt}")
+        print(f"cost: ${cost:.4f} ({tokens} tokens)  replans: {r.replans_used}")
+        print("nodes:")
+        attempts: dict[str, int] = {}
+        for a in st.attempts:
+            attempts[a.node_id] = attempts.get(a.node_id, 0) + 1
+        for n in st.nodes:
+            deps = f" <- {', '.join(n.dependency_ids)}" if n.dependency_ids else ""
+            print(f"  {n.node_id:<20} {n.status:<18} {n.permission_tier:<10} "
+                  f"tries={attempts.get(n.node_id, 0)} [{n.role_name}]{deps}")
+        if pending:
+            print("pending approvals:")
+            for a in pending:
+                print(f"  {a.approval_id}  {a.kind:<15} {a.title}")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    store = _open_store(args)
+    if store is None:
+        return 2
+    try:
+        status = "denied" if args.deny else "approved"
+        try:
+            rec = store.resolve_approval(args.approval_id, status)
+        except KeyError:
+            print(f"no approval {args.approval_id}", file=sys.stderr)
+            return 2
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        print(f"{rec.approval_id} {status}: {rec.title}")
+        run = store.get_run(rec.run_id)
+        if run.status in ("paused", "halted"):
+            print(f"run is {run.status}; continue it with: claude-orch resume {run.run_id}")
+        return 0
+    finally:
+        store.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="claude-orch", description="Orchestrate graphs of headless Claude Code sessions.")
+    p.add_argument("--version", action="version", version=f"claude-orch {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp: argparse.ArgumentParser, config: bool = True) -> None:
+        sp.add_argument("--repo", help="repository to operate on (default: current directory)")
+        if config:
+            sp.add_argument("--config", help="config file (default: <repo>/claude-orch.toml)")
+
+    def drive(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--no-tui", action="store_true", help="plain console output instead of the TUI")
+        sp.add_argument("-v", "--verbose", action="store_true", help="debug logging to .claude-orch/claude-orch.log")
+
+    sp = sub.add_parser("run", help="start a new run")
+    sp.add_argument("prompt")
+    sp.add_argument("--budget", type=float, help="run-level cost ceiling in USD (overrides config)")
+    common(sp)
+    drive(sp)
+    sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser("resume", help="resume a run from persisted state")
+    sp.add_argument("run_id")
+    common(sp)
+    drive(sp)
+    sp.set_defaults(func=cmd_resume)
+
+    sp = sub.add_parser("status", help="print a summary of runs or one run")
+    sp.add_argument("run_id", nargs="?")
+    sp.add_argument("--json", action="store_true")
+    common(sp)
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("approve", help="resolve a pending approval request")
+    sp.add_argument("approval_id")
+    sp.add_argument("--deny", action="store_true")
+    common(sp)
+    sp.set_defaults(func=cmd_approve)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
