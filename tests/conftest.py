@@ -16,6 +16,7 @@ class FakeClaude:
         self.bin = f"{shlex.quote(sys.executable)} {shlex.quote(str(FAKE))}"
         monkeypatch.setenv("FAKE_CLAUDE_SCRIPT", str(self.script))
         monkeypatch.setenv("FAKE_CLAUDE_LOG", str(self.log))
+        monkeypatch.setenv("CLAUDE_ORCH_CLAUDE_BIN", self.bin)
         self.set([])
 
     def set(self, responses):
@@ -28,6 +29,12 @@ class FakeClaude:
         if not self.log.exists():
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+
+@pytest.fixture(autouse=True)
+def _never_call_real_claude(monkeypatch):
+    """Tests must never reach the real claude CLI (costs money, needs auth)."""
+    monkeypatch.setenv("CLAUDE_ORCH_CLAUDE_BIN", "/nonexistent/claude-for-tests")
 
 
 @pytest.fixture
