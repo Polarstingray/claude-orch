@@ -111,3 +111,14 @@ def test_budget(tmp_path):
     assert bt2.run_total_usd == pytest.approx(1.05) and bt2.node_total("a") == pytest.approx(0.45)
     assert bt2.remaining_for("b") == 0.0
     store.close()
+
+
+def test_release_frees_integration_branch(git_repo, gm):
+    n = mk("a")
+    gm.create_worktree(n)
+    gm.release()
+    assert not gm.worktree_root.exists()
+    git(git_repo, "checkout", "-q", "orch/r1")
+    git(git_repo, "checkout", "-q", "main")
+    gm.setup()  # resume path re-creates it
+    assert (gm.integration_dir / ".git").exists()

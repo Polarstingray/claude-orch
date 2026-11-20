@@ -188,6 +188,8 @@ class Orchestrator:
             self.run_loop()
         except ApprovalCancelled:
             self._pause()
+        finally:
+            self._release_worktrees()
         return run.run_id
 
     def _plan_initial(self) -> list[Node] | None:
@@ -247,7 +249,21 @@ class Orchestrator:
         self.config.repo_path = type(self.config.repo_path)(run.repo_path)
         self._init_subsystems(run)
         assert self.git is not None
+        if run.status == RunStatus.COMPLETED.value:
+            self.graph = Graph.rehydrate(state)
+            self._release_worktrees()  # also clears worktrees left by older versions
+            self._log(f"run {run_id} already completed; work is on branch {run.integration_branch}")
+            return
         self.git.setup(run.base_ref or "HEAD")
+        try:
+            self._resume_loaded(state)
+        finally:
+            self._release_worktrees()
+
+    def _resume_loaded(self, state) -> None:
+        run = state.run
+        run_id = run.run_id
+        assert self.git is not None
         self.graph = Graph.rehydrate(state)
         for node in self.graph.nodes.values():
             node.reset_interrupted()
@@ -265,9 +281,6 @@ class Orchestrator:
             self.store, run_id, self._effective_run_ceiling(state.approvals),
             self.config.budget.node_ceiling_usd, state.costs,
         )
-        if run.status == RunStatus.COMPLETED.value:
-            self._log(f"run {run_id} already completed")
-            return
         self._persist_graph()
         self._log(f"resuming run {run_id}")
         try:
@@ -303,6 +316,14 @@ class Orchestrator:
                 if new is not None and (ceiling is None or new > ceiling):
                     ceiling = float(new)
         return ceiling
+
+    def _release_worktrees(self) -> None:
+        if self.git is None:
+            return
+        try:
+            self.git.release()
+        except Exception:  # noqa: BLE001 - cleanup must never mask the run's outcome
+            log.exception("failed to release worktrees")
 
     def _pause(self) -> None:
         if self.run is not None and self.status not in (RunStatus.COMPLETED, RunStatus.HALTED):
@@ -357,8 +378,7 @@ class Orchestrator:
 
     def _complete(self) -> None:
         self._set_status(RunStatus.COMPLETED)
-        if self.git:
-            self.git.cleanup()
+        self._release_worktrees()
         assert self.run is not None and self.budget is not None
         self._log(
             f"run complete: work is on branch {self.run.integration_branch}"

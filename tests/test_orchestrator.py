@@ -230,3 +230,43 @@ def test_run_requires_budget(git_repo, fake_claude):
     c = cfgmod.from_dict({}, repo_path=git_repo)
     with pytest.raises(cfgmod.ConfigError):
         Orchestrator(c).start("x")
+
+
+def _worktrees(repo):
+    return [l for l in git(repo, "worktree", "list", "--porcelain").splitlines() if l.startswith("worktree ")]
+
+
+def test_completed_run_releases_worktrees(make, fake_claude, git_repo):
+    fake_claude.set([plan(node("a")), work("a")])
+    o = make()
+    run_id = o.start("x")
+    assert o.status is RunStatus.COMPLETED
+    assert _worktrees(git_repo) == [f"worktree {git_repo}"]
+    git(git_repo, "checkout", "-q", f"orch/{run_id}")  # used to fail: "already used by worktree"
+    assert (git_repo / "a.txt").read_text() == "a"
+
+
+def test_paused_run_releases_and_resume_recreates(make, fake_claude, git_repo):
+    fake_claude.set([plan(node("a"), node("b", ["a"])), work("a"), work("b")])
+    o = make()
+    o.bus.subscribe(lambda e: o.stop(), NodeSucceeded)
+    run_id = o.start("x")
+    assert o.status is RunStatus.PAUSED
+    assert len(_worktrees(git_repo)) == 1
+    o2 = make()
+    o2.resume(run_id)
+    assert o2.status is RunStatus.COMPLETED and len(_worktrees(git_repo)) == 1
+
+
+def test_resume_completed_run_cleans_stale_worktree(make, fake_claude, git_repo):
+    fake_claude.set([plan(node("a")), work("a")])
+    o = make()
+    run_id = o.start("x")
+    # simulate a run finished by an older version that left the integration worktree behind
+    stale = git_repo / ".claude-orch" / "worktrees" / run_id / "_integration"
+    git(git_repo, "worktree", "add", "-q", str(stale), f"orch/{run_id}")
+    o2 = make()
+    o2.resume(run_id)
+    assert o2.status is RunStatus.COMPLETED
+    assert len(_worktrees(git_repo)) == 1 and not stale.exists()
+    assert worker_calls(fake_claude, "a").__len__() == 1

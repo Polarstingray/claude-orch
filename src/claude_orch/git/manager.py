@@ -237,3 +237,24 @@ class GitManager:
         for child in self.worktree_root.iterdir():
             if child.name != "_integration":
                 self.remove_worktree(child.name)
+
+    def release(self) -> None:
+        """Remove every worktree for this run, including the integration one.
+
+        Called whenever the orchestrator stops driving the run (completed,
+        paused, halted, crashed). While a worktree has ``orch/<run_id>``
+        checked out, git refuses to check that branch out anywhere else, so it
+        must not outlive the run. Branches are kept; ``setup()`` re-creates the
+        integration worktree on resume.
+        """
+        self.cleanup()
+        if self.integration_dir.exists():
+            self._git("merge", "--abort", cwd=self.integration_dir, check=False)
+            self._git("worktree", "remove", "--force", str(self.integration_dir), check=False)
+            if self.integration_dir.exists():
+                shutil.rmtree(self.integration_dir, ignore_errors=True)
+        self._git("worktree", "prune", check=False)
+        try:
+            self.worktree_root.rmdir()
+        except OSError:
+            pass
