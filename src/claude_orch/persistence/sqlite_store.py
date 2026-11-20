@@ -122,17 +122,18 @@ class SqliteStateStore(StateStore):
     def _upsert_node(c: sqlite3.Connection, n: NodeRecord) -> None:
         c.execute(
             "INSERT INTO nodes (node_id, run_id, role_name, role_prompt, task, permission_tier,"
-            " requested_tier, status, dependency_ids, branch_name, checks, expects_change, position)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " requested_tier, status, dependency_ids, branch_name, checks, expects_change, position,"
+            " retry_base) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(run_id, node_id) DO UPDATE SET role_name=excluded.role_name,"
             " role_prompt=excluded.role_prompt, task=excluded.task,"
             " permission_tier=excluded.permission_tier, requested_tier=excluded.requested_tier,"
             " status=excluded.status, dependency_ids=excluded.dependency_ids,"
             " branch_name=excluded.branch_name, checks=excluded.checks,"
-            " expects_change=excluded.expects_change, position=excluded.position",
+            " expects_change=excluded.expects_change, position=excluded.position,"
+            " retry_base=excluded.retry_base",
             (n.node_id, n.run_id, n.role_name, n.role_prompt, n.task, n.permission_tier,
              n.requested_tier, n.status, json.dumps(n.dependency_ids), n.branch_name,
-             json.dumps(n.checks), int(n.expects_change), n.position),
+             json.dumps(n.checks), int(n.expects_change), n.position, n.retry_base),
         )
 
     def save_node(self, node: NodeRecord) -> None:
@@ -162,7 +163,7 @@ class SqliteStateStore(StateStore):
             requested_tier=r["requested_tier"], status=r["status"],
             dependency_ids=json.loads(r["dependency_ids"]), branch_name=r["branch_name"],
             checks=json.loads(r["checks"]), expects_change=bool(r["expects_change"]),
-            position=r["position"],
+            position=r["position"], retry_base=r["retry_base"],
         )
 
     # --- attempts -------------------------------------------------------

@@ -44,6 +44,7 @@ class NodeRecord:
     checks: list[dict[str, Any]] = field(default_factory=list)
     expects_change: bool = True
     position: int = 0
+    retry_base: int = 0
 
 
 @dataclass

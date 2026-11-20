@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     branch_name      TEXT,
     checks           TEXT NOT NULL DEFAULT '[]',
     expects_change   INTEGER NOT NULL DEFAULT 1,
+    retry_base       INTEGER NOT NULL DEFAULT 0,
     position         INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (run_id, node_id)
 );
