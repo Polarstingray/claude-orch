@@ -240,6 +240,8 @@ def describe_graph(graph: Graph) -> str:
 
 
 class PlannerSession(SessionRunner):
+    last_result: SessionResult | None = None
+
     def effective_tier(self, context: SessionContext) -> PermissionTier:
         return PermissionTier.READ_ONLY  # planners never edit
 
