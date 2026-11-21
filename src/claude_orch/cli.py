@@ -13,6 +13,7 @@ from typing import Callable
 from . import __version__
 from . import config as cfgmod
 from .events import ApprovalRequested, Event, LogLine, RunHalted, SessionOutput
+from .observability.format import format_payload, kind_label
 from .persistence import RunNotFound, SqliteStateStore
 
 
@@ -41,9 +42,11 @@ def _console_observer(cfg: cfgmod.Config) -> Callable[[Event], None]:
             for line in event.text.splitlines():
                 print(f"    {event.node_id} | {line}", flush=True)
         elif isinstance(event, ApprovalRequested):
-            print(f"\n*** APPROVAL REQUIRED ({event.kind}): {event.title}", flush=True)
-            print(json.dumps({k: v for k, v in event.payload.items() if k != "attempts"}, indent=2,
-                             default=str)[:3000])
+            print(f"\n*** APPROVAL REQUIRED ({kind_label(event.kind, event.payload)}): {event.title}",
+                  flush=True)
+            for line in format_payload(event.kind, event.payload).splitlines():
+                print(f"    {line}" if line else "")
+            print("    (raw payload: claude-orch status <run-id> --json)")
             print(f"    approve: claude-orch approve {event.approval_id} --repo {cfg.repo_path}")
             print(f"    deny:    claude-orch approve {event.approval_id} --deny --repo {cfg.repo_path}\n",
                   flush=True)
@@ -168,7 +171,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         if not args.run_id:
             runs = store.list_runs()
             if args.json:
-                print(json.dumps([r.__dict__ for r in runs], indent=2))
+                print(json.dumps([
+                    {**r.__dict__,
+                     "pending_approvals": [a.__dict__ for a in store.list_pending_approvals(r.run_id)]}
+                    for r in runs
+                ], indent=2, default=str))
                 return 0
             for r in runs:
                 pending = len(store.list_pending_approvals(r.run_id))
@@ -207,6 +214,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             print("pending approvals:")
             for a in pending:
                 print(f"  {a.approval_id}  {a.kind:<15} {a.title}")
+                for line in format_payload(a.kind, a.payload).splitlines():
+                    print(f"      {line}" if line else "")
+            print("(use --json for the raw approval payloads)")
         return 0
     finally:
         store.close()
@@ -302,7 +312,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("status", help="print a summary of runs or one run")
     sp.add_argument("run_id", nargs="?")
-    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--json", action="store_true",
+                    help="machine-readable output, including raw pending approval payloads")
     common(sp)
     sp.set_defaults(func=cmd_status)
 

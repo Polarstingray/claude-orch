@@ -39,6 +39,14 @@ def test_tui_approve_with_keypress(git_repo, fake_claude):
                 if app.pending:
                     break
             assert app.pending and app.query_one("#approval").has_class("visible")
+            readable = app.approval_text().plain
+            assert "Plan (1 node)" in readable and "a [impl]" in readable
+            assert "read_only -> write" in readable and '"grants"' not in readable
+            await pilot.press("r")  # raw JSON toggle
+            raw = app.approval_text().plain
+            assert app.show_raw and '"grants"' in raw and '"plan"' in raw
+            await pilot.press("r")
+            assert not app.show_raw and "Plan (1 node)" in app.approval_text().plain
             await pilot.press("a")
             for _ in range(200):
                 await pilot.pause(0.05)
@@ -82,12 +90,16 @@ def test_cli_no_tui_with_external_approve(git_repo, fake_claude, capsys):
     t.join(30)
     assert result["rc"] == 0
     out = capsys.readouterr().out
-    assert "APPROVAL REQUIRED" in out and "completed" in out
+    assert "APPROVAL REQUIRED (plan approval)" in out and "completed" in out
+    assert "Plan (1 node):" in out and "1. a [impl]" in out and "task: build a" in out
+    assert '"grants"' not in out  # readable text, not raw JSON
 
     assert main(["status", "--repo", str(git_repo)]) == 0
     assert "completed" in capsys.readouterr().out
     assert main(["status", "--repo", str(git_repo), "--json"]) == 0
-    run_id = json.loads(capsys.readouterr().out)[0]["run_id"]
+    listed = json.loads(capsys.readouterr().out)[0]
+    run_id = listed["run_id"]
+    assert listed["pending_approvals"] == []
     assert main(["status", run_id, "--repo", str(git_repo)]) == 0
     assert "a " in capsys.readouterr().out
     assert main(["approve", approval_id, "--repo", str(git_repo)]) == 1  # already resolved
@@ -190,3 +202,28 @@ def test_cli_clean_branches_and_stale_dirs(git_repo):
     assert _branches(git_repo) == {"main"}
     assert len(_worktrees(git_repo)) == 1
     assert not (git_repo / ".claude-orch" / "worktrees" / "run-a").exists()
+
+
+def test_status_shows_readable_and_raw_pending_approvals(git_repo, capsys):
+    from claude_orch.persistence import ApprovalRecord, RunRecord, SqliteStateStore
+
+    write_config(git_repo)
+    db = git_repo / ".claude-orch" / "state.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    s = SqliteStateStore(db)
+    s.create_run(RunRecord(run_id="run-x", prompt="p", status="awaiting_approval",
+                           repo_path=str(git_repo)))
+    payload = {"grants": [{"node_id": "b", "role": "dev", "from": "read_only", "to": "shell",
+                           "reason": "needs to run tests", "task": "t"}]}
+    s.save_approval(ApprovalRecord(approval_id="ap-x", run_id="run-x", kind="escalation",
+                                   payload=payload, status="pending", title="Node b requests shell access"))
+    s.close()
+
+    assert main(["status", "run-x", "--repo", str(git_repo)]) == 0
+    out = capsys.readouterr().out
+    assert "b [dev]: read_only -> shell — needs to run tests" in out and "--json" in out
+    assert main(["status", "run-x", "--repo", str(git_repo), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["pending_approvals"][0]["payload"] == payload
+    assert main(["status", "--repo", str(git_repo), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["pending_approvals"][0]["payload"] == payload

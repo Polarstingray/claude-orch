@@ -51,8 +51,14 @@ also prints a note when the working tree is dirty. Repository files the prompt
 mentions, such as a design document, are listed in every node's context. The
 planner aims for at most `[planning] max_nodes` nodes (default 8).
 
-TUI keys: `a` approve, `d` deny, `q` pause and quit. You can resume a paused
-run later.
+TUI keys: `a` approve, `d` deny, `r` toggle the raw JSON payload of the
+current approval, `q` pause and quit. You can resume a paused run later.
+
+Approval requests are shown as readable text in the TUI, the `--no-tui`
+console, `claude-orch status RUN_ID` and notifications: a plan lists each node
+with its id, role, task, dependencies and tier; an escalation lists which nodes
+ask for which tier; a replan lists each proposed change on one line. Use
+`claude-orch status [RUN_ID] --json` for the raw payloads.
 
 ## How it works
 
@@ -81,7 +87,8 @@ run later.
 - **Persistence.** All state lives in `<repo>/.claude-orch/state.db` (SQLite).
   `resume` never re-runs a node that already succeeded.
 - **Notifications.** Desktop (`notify-send`/macOS) and/or an ntfy-style webhook
-  for every approval request.
+  for every approval request, with the same readable summary (truncated to
+  about 600 characters) and the approve/deny commands.
 
 ## Development
 

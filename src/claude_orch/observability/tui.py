@@ -9,9 +9,8 @@ same entry point as ``claude-orch approve``) and ``Orchestrator.stop``.
 
 from __future__ import annotations
 
-import json
 import threading
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -35,9 +34,27 @@ from ..events import (
     SessionOutput,
     VerificationMismatch,
 )
+from .format import format_payload, kind_label, raw_payload_json
 
 if TYPE_CHECKING:
     from ..orchestrator import Orchestrator
+
+APPROVAL_TITLE = "approval required — [a]pprove / [d]eny / [r]aw JSON"
+APPROVAL_TITLE_RAW = "approval required (raw payload) — [a]pprove / [d]eny / [r]eadable"
+
+
+def _compact_attempts(payload: dict[str, Any]) -> dict[str, Any]:
+    """Raw payload with the (large) attempt history reduced to number/status/detail."""
+    payload = dict(payload)
+    if isinstance(payload.get("attempts"), list):
+        payload["attempts"] = [
+            {"n": a.get("attempt_number"), "status": a.get("final_status"),
+             "detail": (a.get("verification_result") or {}).get("detail")}
+            if isinstance(a, dict) else a
+            for a in payload["attempts"]
+        ]
+    return payload
+
 
 STATUS_STYLE = {
     "pending": "dim",
@@ -103,6 +120,7 @@ class OrchApp(App):
     BINDINGS = [
         Binding("a", "approve", "Approve"),
         Binding("d", "deny", "Deny"),
+        Binding("r", "toggle_raw", "Raw JSON"),
         Binding("q", "quit_run", "Pause & quit"),
     ]
 
@@ -118,6 +136,7 @@ class OrchApp(App):
         self.notes = list(notes or [])  # shown in the log pane at start-up
         self.cancelled = False          # the user declined ``confirm``
         self.pending: list[ApprovalRequested] = []
+        self.show_raw = False           # approval panel shows the raw JSON payload
         self.current_node: str | None = None
         self.thread: threading.Thread | None = None
         self.error: BaseException | None = None
@@ -141,7 +160,7 @@ class OrchApp(App):
         self.query_one("#graph").border_title = "graph"
         self.query_one("#output").border_title = "session output"
         self.query_one("#log").border_title = "log"
-        self.query_one("#approval").border_title = "approval required — [a]pprove / [d]eny"
+        self.query_one("#approval").border_title = APPROVAL_TITLE
         self._ui_thread = threading.get_ident()
         for note in self.notes:
             self._log(note, "warning")
@@ -263,20 +282,24 @@ class OrchApp(App):
         if not self.pending:
             panel.remove_class("visible")
             return
-        req = self.pending[0]
-        payload = {k: v for k, v in req.payload.items() if k != "handled"}
-        if "attempts" in payload:
-            payload["attempts"] = [
-                {"n": a.get("attempt_number"), "status": a.get("final_status"),
-                 "detail": (a.get("verification_result") or {}).get("detail")}
-                for a in payload["attempts"]
-            ]
-        body = Text()
-        body.append(f"[{req.kind}] {req.title}\n", style="bold")
-        body.append(f"id: {req.approval_id}\n", style="dim")
-        body.append(json.dumps(payload, indent=2, default=str)[:6000])
-        self.query_one("#approval-body", Static).update(body)
+        self.query_one("#approval-body", Static).update(self.approval_text())
         panel.add_class("visible")
+
+    def approval_text(self) -> Text:
+        """The approval panel's content for the oldest pending request."""
+        body = Text()
+        if not self.pending:
+            return body
+        req = self.pending[0]
+        body.append(f"[{kind_label(req.kind, req.payload)}] {req.title}\n", style="bold")
+        body.append(f"id: {req.approval_id}\n\n", style="dim")
+        if self.show_raw:
+            body.append(raw_payload_json(_compact_attempts(req.payload), limit=6000))
+        else:
+            body.append(format_payload(req.kind, req.payload))
+        if len(self.pending) > 1:
+            body.append(f"\n\n(+{len(self.pending) - 1} more pending)", style="dim")
+        return body
 
     def _on_finished(self) -> None:
         self._refresh_graph()
@@ -302,6 +325,11 @@ class OrchApp(App):
 
     def action_deny(self) -> None:
         self._decide(False)
+
+    def action_toggle_raw(self) -> None:
+        self.show_raw = not self.show_raw
+        self.query_one("#approval").border_title = APPROVAL_TITLE_RAW if self.show_raw else APPROVAL_TITLE
+        self._show_approval()
 
     def action_quit_run(self) -> None:
         self.orch.stop()

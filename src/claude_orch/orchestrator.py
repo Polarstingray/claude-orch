@@ -247,9 +247,16 @@ class Orchestrator:
             f"- {n.id} [{n.role.name}] tier={(n.requested_tier or n.permission_tier).value}"
             f" deps={n.dependencies}: {n.task[:160]}" for n in self.graph.topological_order()
         )
-        req = self.permissions.request_batch_escalation(
-            self.run_id, nodes, summary, extra={"checks": checks} if checks else None
-        )
+        plan = [
+            {"id": n.id, "role": n.role.name, "task": n.task, "dependencies": list(n.dependencies),
+             "permission_tier": n.permission_tier.value,
+             "requested_tier": n.requested_tier.value if n.requested_tier else None}
+            for n in self.graph.topological_order()
+        ]
+        extra: dict = {"plan": plan}
+        if checks:
+            extra["checks"] = checks
+        req = self.permissions.request_batch_escalation(self.run_id, nodes, summary, extra=extra)
         if req is None:
             return True
         self._set_status(RunStatus.AWAITING_APPROVAL)

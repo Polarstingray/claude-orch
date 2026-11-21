@@ -39,6 +39,7 @@ def test_fanout_survives_broken_backend(caplog):
                                       payload={"node_id": "a", "attempts": [1, 2, 3]}))
     assert len(rec.sent) == 1
     assert "claude-orch approve ap-1" in rec.sent[0].body and "attempts" not in rec.sent[0].body
+    assert rec.sent[0].body.startswith("retry ceiling: node a failed\nNode: a")
     assert "secret" not in caplog.text and "ConnectionError" in caplog.text
 
 
@@ -71,3 +72,20 @@ def test_backends_from_config():
     assert [b.name for b in backends_from_config(NotificationConfig(desktop=True, webhook_url="http://x"))] == \
         ["desktop", "webhook"]
     assert backends_from_config(NotificationConfig(desktop=False)) == []
+
+
+def test_notification_body_is_readable_and_truncated():
+    bus = EventBus()
+    rec = Recorder()
+    NotificationService([rec], bus, background=False)
+    plan = [{"id": f"n{i}", "role": "dev", "task": "do a long thing " * 10, "dependencies": [],
+             "permission_tier": "read_only", "requested_tier": "write"} for i in range(30)]
+    grants = [{"node_id": p["id"], "role": "dev", "from": "read_only", "to": "write"} for p in plan]
+    bus.publish(ApprovalRequested("r1", approval_id="ap-2", kind="escalation", title="Approve plan",
+                                  payload={"grants": grants, "plan_summary": "x", "plan": plan}))
+    body = rec.sent[0].body
+    summary, _, commands = body.partition("\n\n")
+    assert summary.startswith("plan approval: Approve plan\nPlan (30 nodes):")
+    assert "1. n0 [dev]" in summary and "more lines)" in summary and "{" not in summary
+    assert len(summary) <= 600
+    assert "claude-orch approve ap-2" in body and "--deny" in body

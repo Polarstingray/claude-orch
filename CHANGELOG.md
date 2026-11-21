@@ -46,19 +46,23 @@ a self-contained task. Paths are relative to the repository root.
     nodes know a source spec exists.
 - README: recommends `uv tool install --editable .`, documents config
   layering, `init`, `clean`, prompt-file warnings and `max_nodes`.
+- **Readable plans and approvals:** approval requests are shown as readable
+  text instead of raw JSON in the TUI approval panel (`observability/tui.py`,
+  `_show_approval`), the `--no-tui` console observer (`cli.py`,
+  `_console_observer`) and `claude-orch status RUN_ID`. A plan lists each node
+  with its id, role, task, dependencies and tier (the plan-approval payload now
+  carries a structured `plan` list); an escalation shows which nodes ask for
+  which tier and why; a replan shows each proposed change on one line; retry,
+  budget and merge-conflict requests get their own summaries. The formatting
+  lives in pure functions in `observability/format.py` (`format_payload`,
+  `describe_change`, `summarize_approval`).
+  - the raw payload stays available: `r` in the TUI toggles raw JSON, and
+    `claude-orch status --json` includes the raw pending approval payloads
+    (for every run in the list view too).
+  - notification bodies (`observability/notify.py`) use the same readable
+    summary, truncated at a line boundary to about 600 characters.
 
 ### Planned — next update
-
-#### Readable plans and approvals
-- Show plans and approval requests as readable text, not raw JSON. This applies
-  to both the TUI approval panel (`observability/tui.py`, `_show_approval`) and
-  the `--no-tui` console observer (`cli.py`, `_console_observer`). For a plan,
-  list each node with its id, role, task, dependencies and requested tier. For
-  an escalation, show which nodes ask for which tier. For a replan, show each
-  proposed change in one line. Keep the raw payload available, e.g. behind a
-  key in the TUI or in `claude-orch status --json`.
-- Notification bodies (`observability/notify.py`) should use the same readable
-  summary.
 
 #### Activity indicator
 - Show a spinner or animated "working…" indicator while a session is running
