@@ -6,9 +6,10 @@ All notable changes to claude-orch are recorded here. The format follows
 
 ## [Unreleased]
 
-The changes under "Added" are implemented but not yet released. The items under
-"Planned" have not been implemented yet. Each planned item is meant to work as
-a self-contained task. Paths are relative to the repository root.
+The changes under "Added" and "Changed" are implemented but not yet released.
+The items under "Planned — later" have not been implemented yet. Each planned
+item is meant to work as a self-contained task. Paths are relative to the
+repository root (source paths are relative to `src/claude_orch/`).
 
 ### Added
 - **Layered configuration:** a global config at
@@ -20,8 +21,7 @@ a self-contained task. Paths are relative to the repository root.
 - **`claude-orch init`:** writes the example config to `./claude-orch.toml`
   (or to `--repo`). `--global` writes the global config instead and creates
   its parent directories. An existing file is never overwritten unless
-  `--force` is given. `claude-orch.example.toml` now ships as package data
-  under `src/claude_orch/` and is loaded with `importlib.resources`.
+  `--force` is given.
 - **`claude-orch clean [RUN_ID]`:** removes leftover worktrees under
   `.claude-orch/worktrees/` for every run, or only RUN_ID, then runs
   `git worktree prune`. Branches are kept unless `--branches` is given, which
@@ -38,14 +38,11 @@ a self-contained task. Paths are relative to the repository root.
   tree is dirty.
 - **Design-document driven runs:**
   - the planner's node limit is configurable as `[planning] max_nodes`
-    (default 8), replacing the hard-coded "prefer 1-8 nodes" in
-    `planning/planner.py`, `INITIAL_INSTRUCTIONS`;
+    (default 8; see "Changed");
   - repository files referenced by the prompt (and present in the node's
     worktree) are listed in every node's prompt under "Files referenced by the
     run prompt" (`execution/context.py`, `build_referenced_files_section`), so
     nodes know a source spec exists.
-- README: recommends `uv tool install --editable .`, documents config
-  layering, `init`, `clean`, prompt-file warnings and `max_nodes`.
 - **Readable plans and approvals:** approval requests are shown as readable
   text instead of raw JSON in the TUI approval panel (`observability/tui.py`,
   `_show_approval`), the `--no-tui` console observer (`cli.py`,
@@ -114,6 +111,23 @@ a self-contained task. Paths are relative to the repository root.
     approval policy. User-initiated replans count toward `replans_used` but
     are not refused by `max_replans`. A message to a paused or halted run
     resumes it; completed runs do not accept messages.
+
+### Changed
+- `claude-orch` with no arguments now opens the interactive TUI instead of
+  exiting with a usage error, and the `PROMPT` argument of `claude-orch run` is optional
+  (`--no-tui` still requires it).
+- Approval requests are shown as readable text instead of raw JSON in the TUI,
+  the console observer, `claude-orch status RUN_ID` and notifications.
+- The planner's "prefer 1-8 nodes" instruction (`planning/planner.py`,
+  `INITIAL_INSTRUCTIONS`) now uses `[planning] max_nodes`.
+- `claude-orch.example.toml` now ships as package data under
+  `src/claude_orch/` and is loaded with `importlib.resources`.
+- `claude-orch status RUN_ID` prints the completion summary for completed
+  runs.
+- README: recommends `uv tool install --editable .`, and documents config
+  layering, `init`, `clean`, prompt-file warnings, `max_nodes`, readable
+  approvals, the activity indicator, the completion summary and the
+  interactive TUI.
 
 ### Planned — later
 
