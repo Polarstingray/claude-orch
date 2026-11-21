@@ -1,0 +1,30 @@
+# claude-orch configuration. Copy to <repo>/claude-orch.toml (or pass --config).
+
+# Command used to invoke Claude Code (env CLAUDE_ORCH_CLAUDE_BIN overrides).
+claude_bin = "claude"
+# model = "sonnet"            # optional; defaults to the CLI's own default
+
+retry_ceiling = 3             # attempts per node before escalating to you
+max_replans = 5               # bounded replanning rounds per run
+session_timeout_s = 3600      # kill a single session after this long
+approval_poll_interval_s = 2  # how often to check for `claude-orch approve` decisions
+
+[budget]
+run_ceiling_usd = 15.00        # REQUIRED: hard stop for the whole run
+# node_ceiling_usd = 1.00     # optional per-node ceiling
+
+# Per-change-type policy for replanning: "auto_apply" or "require_approval".
+# Regardless of this table, raising a node's permission tier and adding nodes
+# with custom check commands always require approval.
+[approval_policy]
+add_node = "auto_apply"
+change_edge = "auto_apply"
+remove_node = "require_approval"
+change_role = "require_approval"
+change_permission = "require_approval"
+
+[notifications]
+desktop = true                # notify-send / macOS notification
+# webhook_url = "https://ntfy.sh/your-private-topic"
+# [notifications.webhook_headers]
+# Authorization = "Bearer ..."
