@@ -53,7 +53,8 @@ repository root (source paths are relative to `src/claude_orch/`).
   budget and merge-conflict requests get their own summaries. The formatting
   lives in pure functions in `observability/format.py` (`format_payload`,
   `describe_change`, `summarize_approval`).
-  - the raw payload stays available: `r` in the TUI toggles raw JSON, and
+  - the raw payload stays available: `r` in the TUI toggles raw JSON (with
+    attempt histories shortened to number, status and detail), and
     `claude-orch status --json` includes the raw pending approval payloads
     (for every run in the list view too).
   - notification bodies (`observability/notify.py`) use the same readable
@@ -83,15 +84,20 @@ repository root (source paths are relative to `src/claude_orch/`).
   `git diff --stat` of that branch against the run's base commit; and the
   exact commands to inspect or merge the work (`git log <base>..orch/<run_id>`,
   `git diff <base>...orch/<run_id>`, `git switch <base> && git merge
-  orch/<run_id>`), using the run's actual base branch.
+  orch/<run_id>`), using the run's actual base branch. If no base branch was
+  recorded (older runs or a detached HEAD), the base commit is used instead
+  and the merge command is a plain `git merge orch/<run_id>`. Cost spent on
+  nodes that a replan removed is listed separately.
   - `observability/summary.py`: pure `summarize_state` (a `RunState` to a
     `CompletionSummary`) and `render_summary` (plain text), plus
     `build_completion_summary`, which loads the run from the StateStore and
     asks git for the diff stat.
   - the base branch is now stored as `runs.base_branch` (new column, added
     automatically to existing databases). For older runs without a stored base
-    commit, it is inferred with `git merge-base` and persisted. If the branch
-    or commit is gone, the summary says the diff is unavailable.
+    commit, it is inferred with `git merge-base` and persisted, unless the
+    merge-base is the branch tip itself (the branch was already merged), in
+    which case nothing is guessed. If the base is unknown or the branch or
+    commit is gone, the summary says the diff is unavailable.
   - shown in a dedicated TUI pane when the run completes, printed after the
     TUI exits and at the end of `--no-tui` runs, and printed by
     `claude-orch status <run_id>` for completed runs.
@@ -110,7 +116,8 @@ repository root (source paths are relative to `src/claude_orch/`).
     passes the text to the planner. Proposed changes go through the normal
     approval policy. User-initiated replans count toward `replans_used` but
     are not refused by `max_replans`. A message to a paused or halted run
-    resumes it; completed runs do not accept messages.
+    resumes it, and is handled once any pending approval has been settled;
+    completed runs do not accept messages.
 
 ### Changed
 - `claude-orch` with no arguments now opens the interactive TUI instead of

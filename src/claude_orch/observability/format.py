@@ -270,7 +270,11 @@ _FORMATTERS = {
 def format_payload(kind: str, payload: dict[str, Any] | None) -> str:
     """Readable multi-line body for an approval payload of the given kind."""
     kind = getattr(kind, "value", kind)
-    payload = dict(payload or {})
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):  # malformed (e.g. a string): show it, don't raise
+        return one_line(payload, 300)
+    payload = dict(payload)
     fmt = _FORMATTERS.get(str(kind), format_generic)
     try:
         return fmt(payload)
@@ -280,7 +284,7 @@ def format_payload(kind: str, payload: dict[str, Any] | None) -> str:
 
 def kind_label(kind: str, payload: dict[str, Any] | None = None) -> str:
     kind = str(getattr(kind, "value", kind))
-    if kind == "escalation" and payload and ("plan" in payload or "plan_summary" in payload):
+    if kind == "escalation" and isinstance(payload, dict) and ("plan" in payload or "plan_summary" in payload):
         return "plan approval"
     return kind.replace("_", " ")
 

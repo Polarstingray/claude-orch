@@ -69,6 +69,8 @@ def test_tracker_shows_until_output_and_clears_on_end():
 
 
 def test_tracker_nested_phases_approvals_and_completion():
+    # synthetic nesting: the orchestrator ends "merging" before "conflict_resolution"
+    # starts, but the tracker must still handle nested phases correctly
     t = ActivityTracker()
     t.on_event(PhaseStarted(R, phase="merging", node_id="a"))
     t.on_event(PhaseStarted(R, phase="conflict_resolution", node_id="a"))

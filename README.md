@@ -53,7 +53,8 @@ mentions, such as a design document, are listed in every node's context. The
 planner aims for at most `[planning] max_nodes` nodes (default 8).
 
 TUI keys: `a` approve, `d` deny, `r` toggle the raw JSON payload of the
-current approval, `m` focus the message input (`Esc` leaves it), `q` pause and
+current approval (attempt histories are shortened to number, status and
+detail; `claude-orch status RUN_ID --json` has the full payload), `m` focus the message input (`Esc` leaves it), `q` pause and
 quit. You can resume a paused run later.
 
 `claude-orch` with no arguments, `claude-orch tui`, or `claude-orch run`
@@ -70,7 +71,8 @@ approval is settled), becomes a replanning round with your text as context.
 The planner's proposed changes go through the normal approval policy.
 User-initiated replans count toward `replans_used` but are not refused by
 `max_replans`. Sending a message to a paused or halted run resumes it (like
-`claude-orch resume`) and handles the message first; a completed run does not
+`claude-orch resume`); the message is handled at the run loop's first safe
+point, after any pending approval has been settled. A completed run does not
 accept messages.
 
 Approval requests are shown as readable text in the TUI, the `--no-tui`
@@ -91,7 +93,10 @@ printed after the TUI exits, at the end of a `--no-tui` run, and by
 attempts and cost, the total cost and tokens, the integration branch
 `orch/<run_id>` with a `git diff --stat` against the run's base commit, and
 the commands to inspect and merge the work, e.g. `git log main..orch/<run_id>`
-and `git merge orch/<run_id>`.
+and `git switch main && git merge orch/<run_id>`. Costs of nodes that a replan
+removed are listed separately. Runs without a recorded base branch fall back
+to the base commit in these commands, and `git merge` is shown without the
+`git switch`.
 
 ## How it works
 

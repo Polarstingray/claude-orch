@@ -40,8 +40,9 @@ class _Frame:
 class ActivityTracker:
     """Tracks the active phase stack and whether it has produced output yet.
 
-    Phases may nest (conflict resolution runs inside merging); the innermost
-    one is shown. Session output hides the indicator until the phase ends.
+    Phases are kept on a stack so nested phases are handled (the innermost one
+    is shown), although the current call sites run them one after another
+    (merging ends before conflict resolution starts). Session output hides the indicator until the phase ends.
     A pending approval, a halt or completion also hides it.
     """
 

@@ -242,7 +242,8 @@ class OrchApp(App):
             self.orch.bus.subscribe(self._from_thread)
             self.set_interval(1.0, self._refresh_status)
             self.set_interval(ACTIVITY_INTERVAL_S, self._tick_activity)
-        self.thread = threading.Thread(target=self._run, name="orchestrator", daemon=True)
+        self.error = None  # an earlier attempt's error no longer describes this run
+        self.thread =threading.Thread(target=self._run, name="orchestrator", daemon=True)
         self.thread.start()
 
     # --- prompt and follow-up input -------------------------------------
@@ -327,7 +328,10 @@ class OrchApp(App):
             self.runner()
         except BaseException as e:  # noqa: BLE001 - surface in the UI rather than die silently
             self.error = e
-            self.call_from_thread(self._log, f"orchestrator error: {type(e).__name__}: {e}", "error")
+            try:
+                self.call_from_thread(self._log, f"orchestrator error: {type(e).__name__}: {e}", "error")
+            except Exception:  # noqa: BLE001 - app already gone; the CLI reports self.error
+                pass
         finally:
             try:
                 self.call_from_thread(self._on_finished)
@@ -496,6 +500,8 @@ class OrchApp(App):
             self.pending.pop(0)
             self._log(str(e), "warning")
             self._show_approval()
+        except Exception as e:  # noqa: BLE001 - e.g. database locked: keep the request, retry later
+            self._log(f"could not record the decision ({type(e).__name__}: {e}); try again", "error")
 
     def action_approve(self) -> None:
         self._decide(True)
@@ -504,6 +510,9 @@ class OrchApp(App):
         self._decide(False)
 
     def action_toggle_raw(self) -> None:
+        if not self.pending:  # nothing to show; don't silently flip the next approval to raw
+            self.bell()
+            return
         self.show_raw = not self.show_raw
         self.query_one("#approval").border_title = APPROVAL_TITLE_RAW if self.show_raw else APPROVAL_TITLE
         self._show_approval()

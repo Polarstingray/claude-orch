@@ -45,6 +45,7 @@ class CompletionSummary:
     cost_usd: float = 0.0
     tokens: int = 0
     planner_cost_usd: float = 0.0
+    removed_cost_usd: float = 0.0  # spent on nodes a replan later removed
     replans: int = 0
     diff_stat: str | None = None  # None: git could not produce one
 
@@ -109,8 +110,10 @@ def summarize_state(
     for n in state.nodes:
         tries = attempts_by_node.get(n.node_id, [])
         line = ""
-        # prefer the summary of the attempt that succeeded, else the latest one
-        for a in sorted(tries, key=lambda a: (a.final_status == "success", a.attempt_number)):
+        # a node that succeeded is described by its successful attempt only;
+        # otherwise by the latest attempt that reported a summary
+        succeeded = [a for a in tries if a.final_status == "success"]
+        for a in sorted(succeeded or tries, key=lambda a: a.attempt_number):
             text = one_line((a.self_report or {}).get("summary"))
             if text:
                 line = text
@@ -128,6 +131,8 @@ def summarize_state(
         cost_usd=sum(c.cost_usd for c in state.costs),
         tokens=sum(c.tokens for c in state.costs),
         planner_cost_usd=cost_by_node.get(None, (0.0, 0))[0],
+        removed_cost_usd=sum(usd for nid, (usd, _) in cost_by_node.items()
+                             if nid is not None and nid not in {n.node_id for n in state.nodes}),
         replans=run.replans_used, diff_stat=diff_stat,
     )
 
@@ -154,7 +159,8 @@ def render_summary(s: CompletionSummary) -> str:
         out.append("  (none)")
     out.append("")
     out.append(f"Total cost: ${s.cost_usd:.4f} ({s.tokens:,} tokens"
-               + (f"; planning ${s.planner_cost_usd:.4f}" if s.planner_cost_usd else "") + ")")
+               + (f"; planning ${s.planner_cost_usd:.4f}" if s.planner_cost_usd else "")
+               + (f"; removed nodes ${s.removed_cost_usd:.4f}" if s.removed_cost_usd else "") + ")")
     out.append(f"Attempts: {s.attempts} ({s.retries} retr{'ies' if s.retries != 1 else 'y'})"
                f"  •  replans: {s.replans}")
     out.append("")
@@ -163,7 +169,7 @@ def render_summary(s: CompletionSummary) -> str:
     out.append(f"Integration branch: {s.integration_branch}  (base: {base}{commit})")
     out.append(f"Changes vs base{commit or ''}:")
     if s.diff_stat is None:
-        out.append("  (diff unavailable: base commit or branch not found)")
+        out.append("  (diff unavailable: base commit unknown or branch not found)")
     elif not s.diff_stat.strip():
         out.append("  (no changes)")
     else:
@@ -191,9 +197,18 @@ def diff_stat(repo: Path, base_commit: str, branch: str) -> str | None:
 
 
 def infer_base_commit(repo: Path, branch: str, base_branch: str | None) -> str | None:
-    """For runs that predate base-commit tracking: merge-base of the branch and the base."""
+    """For runs that predate base-commit tracking: merge-base of the branch and the base.
+
+    Returns None when the merge-base is the branch tip itself (the branch was
+    already merged into the base, or has no commits): the original base can't
+    be recovered then, and guessing it would report "no changes".
+    """
     out = _git(repo, "merge-base", base_branch or "HEAD", branch)
-    return out.strip() if out and out.strip() else None
+    base = out.strip() if out else ""
+    if not base:
+        return None
+    tip = (_git(repo, "rev-parse", "--verify", f"{branch}^{{commit}}") or "").strip()
+    return None if base == tip else base
 
 
 def build_completion_summary(

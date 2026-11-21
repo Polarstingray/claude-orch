@@ -51,7 +51,11 @@ def _console_observer(cfg: cfgmod.Config, spinner: ConsoleSpinner | None = None)
         if isinstance(event, _PRINTED):
             with spinner.printing():  # erase the spinner line, print, redraw on next tick
                 _print(event)
-        spinner.on_event(event)
+                # update the spinner state before the lock is released, so the
+                # drawing thread never redraws an out-of-date frame after output
+                spinner.on_event(event)
+        else:
+            spinner.on_event(event)
 
     def _print(event: Event) -> None:
         if isinstance(event, LogLine):
@@ -64,7 +68,7 @@ def _console_observer(cfg: cfgmod.Config, spinner: ConsoleSpinner | None = None)
                   flush=True)
             for line in format_payload(event.kind, event.payload).splitlines():
                 print(f"    {line}" if line else "")
-            print("    (raw payload: claude-orch status <run-id> --json)")
+            print(f"    (raw payload: claude-orch status {event.run_id} --json --repo {cfg.repo_path})")
             print(f"    approve: claude-orch approve {event.approval_id} --repo {cfg.repo_path}")
             print(f"    deny:    claude-orch approve {event.approval_id} --deny --repo {cfg.repo_path}\n",
                   flush=True)
@@ -278,7 +282,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         if pending:
             print("pending approvals:")
             for a in pending:
-                print(f"  {a.approval_id}  {a.kind:<15} {a.title}")
+                print(f"  {a.approval_id}  {kind_label(a.kind, a.payload):<15} {a.title}")
                 for line in format_payload(a.kind, a.payload).splitlines():
                     print(f"      {line}" if line else "")
             print("(use --json for the raw approval payloads)")
