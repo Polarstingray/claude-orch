@@ -162,6 +162,7 @@ class Orchestrator:
         self._init_subsystems(run)
         assert self.git is not None
         run.base_ref = self.git.setup()
+        run.base_branch = self.git.current_branch()
         run.integration_branch = self.git.integration_branch
         self.store.create_run(run)
         self.budget = BudgetTracker(

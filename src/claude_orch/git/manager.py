@@ -118,6 +118,11 @@ class GitManager:
             self._git("reset", "-q", "--hard", cwd=self.integration_dir, check=False)
         return base
 
+    def current_branch(self) -> str | None:
+        """The branch checked out in the user's repo, or None when HEAD is detached."""
+        out = self._git("symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
+        return out or None
+
     def integration_head(self) -> str:
         return self._git("rev-parse", self.integration_branch).stdout.strip()
 

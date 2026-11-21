@@ -79,6 +79,25 @@ a self-contained task. Paths are relative to the repository root.
     background thread with carriage-return redraws. Every console line is
     printed under the spinner's lock after its line has been erased, so log
     lines are never corrupted.
+- **Completion summary:** when a run completes, claude-orch shows a success
+  message and an overview: each node with a one-line summary, its status,
+  attempts, retries and cost; total cost and tokens (planning cost included);
+  attempts, retries and replans; the integration branch `orch/<run_id>`; a
+  `git diff --stat` of that branch against the run's base commit; and the
+  exact commands to inspect or merge the work (`git log <base>..orch/<run_id>`,
+  `git diff <base>...orch/<run_id>`, `git switch <base> && git merge
+  orch/<run_id>`), using the run's actual base branch.
+  - `observability/summary.py`: pure `summarize_state` (a `RunState` to a
+    `CompletionSummary`) and `render_summary` (plain text), plus
+    `build_completion_summary`, which loads the run from the StateStore and
+    asks git for the diff stat.
+  - the base branch is now stored as `runs.base_branch` (new column, added
+    automatically to existing databases). For older runs without a stored base
+    commit, it is inferred with `git merge-base` and persisted. If the branch
+    or commit is gone, the summary says the diff is unavailable.
+  - shown in a dedicated TUI pane when the run completes, printed after the
+    TUI exits and at the end of `--no-tui` runs, and printed by
+    `claude-orch status <run_id>` for completed runs.
 
 ### Planned — next update
 
@@ -92,17 +111,6 @@ a self-contained task. Paths are relative to the repository root.
   first version may treat a message as a replan trigger with the user's text
   as context (`Orchestrator.request_replan`). Each message goes through the
   normal approval policy.
-
-#### Clear completion summary
-- When a run completes, show a clear success message and an overview. The
-  overview should include the nodes that ran and a one-line summary of each,
-  total cost and tokens, attempts and retries, the integration branch name, a
-  `git diff --stat` of the integration branch against the run's base commit,
-  and the exact commands to inspect or merge the work, e.g.
-  `git log main..orch/<run_id>` and `git merge orch/<run_id>`.
-- Show it in the TUI (a dedicated pane or modal) and print it after the TUI
-  exits and in `--no-tui` mode. `claude-orch status <run_id>` should show the
-  same overview for completed runs.
 
 ### Planned — later
 

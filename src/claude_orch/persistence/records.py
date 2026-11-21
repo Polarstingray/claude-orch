@@ -27,6 +27,7 @@ class RunRecord:
     replans_used: int = 0
     created_at: str = field(default_factory=utcnow)
     updated_at: str = field(default_factory=utcnow)
+    base_branch: str | None = None  # branch checked out when the run started (None if detached/unknown)
 
 
 @dataclass

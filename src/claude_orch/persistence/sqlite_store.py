@@ -52,6 +52,13 @@ class SqliteStateStore(StateStore):
         self._conn.execute("PRAGMA busy_timeout=30000")
         schema = resources.files(__package__).joinpath("schema.sql").read_text()
         self._conn.executescript(schema)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a database was first created."""
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(runs)")}
+        if "base_branch" not in cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN base_branch TEXT")
 
     # ------------------------------------------------------------------
     @contextmanager
@@ -79,18 +86,19 @@ class SqliteStateStore(StateStore):
         with self._tx() as c:
             c.execute(
                 "INSERT INTO runs (run_id, prompt, status, repo_path, integration_branch,"
-                " base_ref, replans_used, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                " base_ref, base_branch, replans_used, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (run.run_id, run.prompt, run.status, run.repo_path, run.integration_branch,
-                 run.base_ref, run.replans_used, run.created_at, run.updated_at),
+                 run.base_ref, run.base_branch, run.replans_used, run.created_at, run.updated_at),
             )
 
     def _update_run(self, c: sqlite3.Connection, run: RunRecord) -> None:
         run.updated_at = utcnow()
         cur = c.execute(
             "UPDATE runs SET prompt=?, status=?, repo_path=?, integration_branch=?, base_ref=?,"
-            " replans_used=?, updated_at=? WHERE run_id=?",
+            " base_branch=?, replans_used=?, updated_at=? WHERE run_id=?",
             (run.prompt, run.status, run.repo_path, run.integration_branch, run.base_ref,
-             run.replans_used, run.updated_at, run.run_id),
+             run.base_branch, run.replans_used, run.updated_at, run.run_id),
         )
         if cur.rowcount == 0:
             raise RunNotFound(run.run_id)
@@ -104,7 +112,7 @@ class SqliteStateStore(StateStore):
         return RunRecord(
             run_id=r["run_id"], prompt=r["prompt"], status=r["status"],
             repo_path=r["repo_path"], integration_branch=r["integration_branch"],
-            base_ref=r["base_ref"], replans_used=r["replans_used"],
+            base_ref=r["base_ref"], base_branch=r["base_branch"], replans_used=r["replans_used"],
             created_at=r["created_at"], updated_at=r["updated_at"],
         )
 

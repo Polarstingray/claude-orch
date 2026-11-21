@@ -66,6 +66,14 @@ resolving a merge conflict. It appears in the TUI status bar and, with
 `--no-tui`, on the console when stdout is a terminal. Nothing is drawn when
 the output is piped or redirected.
 
+When a run completes, the TUI opens a summary pane, and the same overview is
+printed after the TUI exits, at the end of a `--no-tui` run, and by
+`claude-orch status RUN_ID`. It lists each node with a one-line summary,
+attempts and cost, the total cost and tokens, the integration branch
+`orch/<run_id>` with a `git diff --stat` against the run's base commit, and
+the commands to inspect and merge the work, e.g. `git log main..orch/<run_id>`
+and `git merge orch/<run_id>`.
+
 ## How it works
 
 - **Planning.** A read-only planner session proposes nodes (role, task,

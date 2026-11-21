@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS runs (
     repo_path   TEXT NOT NULL,
     integration_branch TEXT,
     base_ref    TEXT,
+    base_branch TEXT,
     replans_used INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL

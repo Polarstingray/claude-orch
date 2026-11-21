@@ -123,12 +123,27 @@ def _drive(cfg: cfgmod.Config, args: argparse.Namespace, action: Callable[["Orch
     run = orch.run
     if run is None:
         return 1
+    if run.status == "completed":
+        _print_completion_summary(orch.store, run.run_id, cfg.repo_path)
+        return 0
     print(f"run {run.run_id}: {run.status}")
     if run.integration_branch:
         print(f"integration branch: {run.integration_branch}")
     if run.status in ("paused", "halted", "awaiting_approval"):
         print(f"continue with: claude-orch resume {run.run_id}")
     return 0 if run.status == "completed" else 2
+
+
+def _print_completion_summary(store, run_id: str, repo_path: Path | None = None) -> None:
+    from .observability.summary import completion_summary_text
+
+    try:
+        text = completion_summary_text(store, run_id, repo_path)
+    except Exception as e:  # noqa: BLE001 - a summary failure must not change the exit code
+        print(f"run {run_id}: completed (could not build summary: {e})")
+        return
+    print()
+    print(text, flush=True)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -214,6 +229,11 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "run": st.run.__dict__, "nodes": [n.__dict__ for n in st.nodes],
                 "cost_usd": cost, "tokens": tokens, "pending_approvals": [a.__dict__ for a in pending],
             }, indent=2, default=str))
+            return 0
+        if st.run.status == "completed":
+            from .observability.summary import completion_summary_text
+
+            print(completion_summary_text(store, args.run_id))
             return 0
         r = st.run
         print(f"run {r.run_id}  [{r.status}]  branch {r.integration_branch}")

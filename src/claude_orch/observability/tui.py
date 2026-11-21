@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from ..orchestrator import Orchestrator
 
 ACTIVITY_INTERVAL_S = 0.1  # spinner frame interval in the status bar
+SUMMARY_TITLE = "run completed — press q to exit"
 APPROVAL_TITLE = "approval required — [a]pprove / [d]eny / [r]aw JSON"
 APPROVAL_TITLE_RAW = "approval required (raw payload) — [a]pprove / [d]eny / [r]eadable"
 
@@ -119,6 +120,8 @@ class OrchApp(App):
     #log { height: 1fr; border: round $accent; }
     #approval { height: auto; max-height: 50%; border: double $warning; padding: 0 1; display: none; }
     #approval.visible { display: block; }
+    #summary { height: auto; max-height: 60%; border: double $success; padding: 0 1; display: none; }
+    #summary.visible { display: block; }
     #status { height: 1; padding: 0 1; background: $boost; }
     """
     BINDINGS = [
@@ -147,12 +150,15 @@ class OrchApp(App):
         self._activity_shown = False
         self.thread: threading.Thread | None = None
         self.error: BaseException | None = None
+        self.summary_text: str | None = None  # completion overview, once the run completed
 
     # --- layout --------------------------------------------------------
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         yield Static("starting…", id="status")
         with Vertical():
+            with VerticalScroll(id="summary"):
+                yield Static("", id="summary-body")
             with VerticalScroll(id="approval"):
                 yield Static("", id="approval-body")
             with Horizontal(id="top"):
@@ -168,6 +174,7 @@ class OrchApp(App):
         self.query_one("#output").border_title = "session output"
         self.query_one("#log").border_title = "log"
         self.query_one("#approval").border_title = APPROVAL_TITLE
+        self.query_one("#summary").border_title = SUMMARY_TITLE
         self._ui_thread = threading.get_ident()
         for note in self.notes:
             self._log(note, "warning")
@@ -330,7 +337,22 @@ class OrchApp(App):
         self._refresh_graph()
         self._refresh_status()
         status = self.orch.run.status if self.orch.run else "?"
+        if status == "completed":
+            self._show_summary()
         self._log(f"orchestrator stopped ({status}). press q to exit.", "info")
+
+    def _show_summary(self) -> None:
+        """Fill and reveal the completion pane (built from the store and git)."""
+        from .summary import completion_summary_text
+
+        o = self.orch
+        try:
+            self.summary_text = completion_summary_text(o.store, o.run.run_id, o.config.repo_path)
+        except Exception as e:  # noqa: BLE001 - never crash the UI over the report
+            self._log(f"could not build completion summary: {type(e).__name__}: {e}", "warning")
+            return
+        self.query_one("#summary-body", Static).update(Text(self.summary_text))
+        self.query_one("#summary").add_class("visible")
 
     # --- actions -------------------------------------------------------
     def _decide(self, approved: bool) -> None:
