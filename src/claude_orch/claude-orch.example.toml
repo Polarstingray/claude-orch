@@ -1,4 +1,6 @@
-# claude-orch configuration. Copy to <repo>/claude-orch.toml (or pass --config).
+# claude-orch configuration. Write it with `claude-orch init` (repo-local
+# claude-orch.toml) or `claude-orch init --global` (~/.config/claude-orch/config.toml).
+# The repo-local file overrides the global one key by key; CLI flags override both.
 
 # Command used to invoke Claude Code (env CLAUDE_ORCH_CLAUDE_BIN overrides).
 claude_bin = "claude"

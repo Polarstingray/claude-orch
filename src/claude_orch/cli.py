@@ -1,4 +1,4 @@
-"""claude-orch command-line entry point: run / resume / status / approve."""
+"""claude-orch command-line entry point: run / resume / status / approve / init / clean."""
 
 from __future__ import annotations
 
@@ -203,6 +203,41 @@ def cmd_approve(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_init(args: argparse.Namespace) -> int:
+    if args.use_global:
+        target = cfgmod.global_config_path()
+    else:
+        repo = Path(args.repo).resolve() if args.repo else Path.cwd()
+        target = repo / cfgmod.REPO_CONFIG_NAME
+    if target.exists() and not args.force:
+        print(f"error: {target} already exists (use --force to overwrite)", file=sys.stderr)
+        return 1
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(cfgmod.example_config_text(), encoding="utf-8")
+    print(f"wrote {target}")
+    if not args.use_global:
+        print("set budget.run_ceiling_usd (or pass --budget) before starting a run")
+    return 0
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    from .git.manager import GitError, clean_worktrees
+
+    cfg = _load_config(args)
+    try:
+        cleaned = clean_worktrees(cfg.repo_path, args.run_id, branches=args.branches,
+                                  state_dir=cfg.state_dir)
+    except GitError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    for rid in cleaned:
+        print(f"cleaned worktrees for {rid}" + (" (branches deleted)" if args.branches else ""))
+    if not cleaned:
+        print("no leftover worktrees")
+    print("pruned git worktree list")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="claude-orch", description="Orchestrate graphs of headless Claude Code sessions.")
     p.add_argument("--version", action="version", version=f"claude-orch {__version__}")
@@ -211,7 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     def common(sp: argparse.ArgumentParser, config: bool = True) -> None:
         sp.add_argument("--repo", help="repository to operate on (default: current directory)")
         if config:
-            sp.add_argument("--config", help="config file (default: <repo>/claude-orch.toml)")
+            sp.add_argument("--config", help="config file (default: <repo>/claude-orch.toml); layered over the global config")
 
     def drive(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--no-tui", action="store_true", help="plain console output instead of the TUI")
@@ -241,6 +276,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--deny", action="store_true")
     common(sp)
     sp.set_defaults(func=cmd_approve)
+
+    sp = sub.add_parser("init", help="write the example config to ./claude-orch.toml (or the global config)")
+    sp.add_argument("--global", dest="use_global", action="store_true",
+                    help="write $XDG_CONFIG_HOME/claude-orch/config.toml (default ~/.config/...) instead")
+    sp.add_argument("--force", action="store_true", help="overwrite an existing config file")
+    common(sp, config=False)
+    sp.set_defaults(func=cmd_init)
+
+    sp = sub.add_parser("clean", help="remove leftover worktrees of stopped runs and prune git's worktree list")
+    sp.add_argument("run_id", nargs="?", help="only clean this run (default: all runs)")
+    sp.add_argument("--branches", action="store_true",
+                    help="also delete the runs' orch/<run_id> and node/<run_id>/* branches")
+    common(sp)
+    sp.set_defaults(func=cmd_clean)
     return p
 
 

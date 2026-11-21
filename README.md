@@ -11,22 +11,36 @@ The full design is in [`docs/claude-orch-design.tex`](docs/claude-orch-design.te
 ## Install
 
 ```sh
-uv tool install .          # or: uv sync && uv run claude-orch ...
+uv tool install --editable .   # or: uv sync && uv run claude-orch ...
 ```
+
+Install with `--editable` so that the installed `claude-orch` keeps running
+the current source. A plain `uv tool install .` copies a snapshot that goes
+stale when the source changes, and you would have to reinstall after each
+change.
 
 It needs Python ≥ 3.11, git, and an authenticated `claude` CLI.
 
 ## Usage
 
 ```sh
-cp claude-orch.example.toml /path/to/repo/claude-orch.toml   # set budget.run_ceiling_usd
 cd /path/to/repo
+claude-orch init                             # writes ./claude-orch.toml; set budget.run_ceiling_usd
 claude-orch run "add input validation to the signup form, with tests"
 claude-orch run "..." --budget 3 --no-tui    # plain console output instead of the TUI
 claude-orch status [RUN_ID] [--json]
 claude-orch approve APPROVAL_ID [--deny]     # from any terminal or a notification
 claude-orch resume RUN_ID                    # after a crash, quit, or halt
+claude-orch clean [RUN_ID] [--branches]      # remove leftover worktrees (keeps branches by default)
 ```
+
+Configuration is layered. The global config at
+`$XDG_CONFIG_HOME/claude-orch/config.toml` (default
+`~/.config/claude-orch/config.toml`, written by `claude-orch init --global`)
+is the baseline. The repo-local `claude-orch.toml` (or `--config FILE`)
+overrides it key by key, and tables are merged. CLI flags such as `--budget`
+override both. `claude-orch init` refuses to overwrite an existing file unless
+you pass `--force`.
 
 TUI keys: `a` approve, `d` deny, `q` pause and quit. You can resume a paused
 run later.

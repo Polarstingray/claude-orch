@@ -6,8 +6,29 @@ All notable changes to claude-orch are recorded here. The format follows
 
 ## [Unreleased]
 
-These items are planned and have not been implemented yet. Each one is meant to
-work as a self-contained task. Paths are relative to the repository root.
+The changes under "Added" are implemented but not yet released. The items under
+"Planned" have not been implemented yet. Each planned item is meant to work as
+a self-contained task. Paths are relative to the repository root.
+
+### Added
+- **Layered configuration:** a global config at
+  `$XDG_CONFIG_HOME/claude-orch/config.toml` (default
+  `~/.config/claude-orch/config.toml`) is the baseline. The repo-local
+  `claude-orch.toml` (or `--config FILE`) overrides it key by key, and tables
+  are deep-merged. CLI flags such as `--budget` override both (`config.py`,
+  `load`, `global_config_path`, `deep_merge`).
+- **`claude-orch init`:** writes the example config to `./claude-orch.toml`
+  (or to `--repo`). `--global` writes the global config instead and creates
+  its parent directories. An existing file is never overwritten unless
+  `--force` is given. `claude-orch.example.toml` now ships as package data
+  under `src/claude_orch/` and is loaded with `importlib.resources`.
+- **`claude-orch clean [RUN_ID]`:** removes leftover worktrees under
+  `.claude-orch/worktrees/` for every run, or only RUN_ID, then runs
+  `git worktree prune`. Branches are kept unless `--branches` is given, which
+  deletes `orch/<run_id>` and `node/<run_id>/*` (`git/manager.py`,
+  `clean_worktrees`).
+- README: recommends `uv tool install --editable .`, documents config
+  layering, `init` and `clean`.
 
 ### Planned — next update
 
@@ -51,16 +72,6 @@ work as a self-contained task. Paths are relative to the repository root.
   exits and in `--no-tui` mode. `claude-orch status <run_id>` should show the
   same overview for completed runs.
 
-#### Easier configuration
-- Global config at `~/.config/claude-orch/config.toml`, or
-  `$XDG_CONFIG_HOME/claude-orch/config.toml`, used as the baseline. A
-  repo-local `claude-orch.toml` overrides it key by key, and CLI flags such as
-  `--budget` override both (`config.py`, `load`).
-- `claude-orch init` writes the example config (`claude-orch.example.toml`,
-  shipped as package data) to `./claude-orch.toml`. It refuses to overwrite an
-  existing file unless `--force` is given. `claude-orch init --global` writes
-  the global file instead.
-
 #### Uncommitted-file warnings
 - Runs work in worktrees checked out from `HEAD`, so uncommitted, untracked and
   out-of-repo files are invisible to the planner and to every node. Before
@@ -79,14 +90,6 @@ document.
 - When the prompt references files in the repository, include those paths in
   every node's context. Nodes see only their own task and their dependencies'
   summaries, so a node otherwise has no way to know the source spec exists.
-
-#### Housekeeping
-- `claude-orch clean [RUN_ID]` removes leftover worktrees under
-  `.claude-orch/worktrees/` and prunes git's worktree list. This is for runs
-  that ended before the 0.1.0 worktree fix or were killed hard. Branches are
-  kept unless `--branches` is given.
-- README: recommend `uv tool install --editable .` so an installed
-  `claude-orch` doesn't go stale when the source changes.
 
 ### Planned — later
 

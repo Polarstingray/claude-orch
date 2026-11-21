@@ -258,3 +258,32 @@ class GitManager:
             self.worktree_root.rmdir()
         except OSError:
             pass
+
+
+def clean_worktrees(
+    repo_path: Path, run_id: str | None = None, branches: bool = False, state_dir: Path | None = None,
+) -> list[str]:
+    """Remove leftover worktrees under ``.claude-orch/worktrees/`` and prune git's list.
+
+    Cleans every run found there, or only ``run_id``. With ``branches``, the
+    run's ``orch/<run_id>`` and ``node/<run_id>/*`` branches are deleted too;
+    otherwise they are kept. Returns the run ids that were cleaned.
+    """
+    repo = Path(repo_path).resolve()
+    root = (Path(state_dir) if state_dir else repo / STATE_DIR_NAME) / "worktrees"
+    if run_id is not None:
+        run_ids = [run_id]
+    else:
+        run_ids = sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+    for rid in run_ids:
+        gm = GitManager(repo, rid, state_dir=state_dir)
+        gm.release()
+        if gm.worktree_root.exists():
+            shutil.rmtree(gm.worktree_root, ignore_errors=True)
+        if branches:
+            refs = gm._git("for-each-ref", "--format=%(refname:short)", f"refs/heads/node/{rid}/").stdout
+            for branch in [gm.integration_branch, *refs.split()]:
+                if gm._branch_exists(branch):
+                    gm._git("branch", "-D", branch, check=False)
+    subprocess.run(["git", "worktree", "prune"], cwd=repo, capture_output=True, text=True)
+    return run_ids

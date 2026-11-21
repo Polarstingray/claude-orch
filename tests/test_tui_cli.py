@@ -96,3 +96,97 @@ def test_cli_no_tui_with_external_approve(git_repo, fake_claude, capsys):
 def test_cli_run_requires_budget(git_repo, capsys):
     assert main(["run", "x", "--repo", str(git_repo), "--no-tui"]) == 2
     assert "run_ceiling_usd" in capsys.readouterr().err
+
+
+def test_cli_budget_flag_overrides_global_and_repo(git_repo, monkeypatch, tmp_path):
+    from claude_orch.cli import _load_config, build_parser
+
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    (xdg / "claude-orch").mkdir(parents=True)
+    (xdg / "claude-orch" / "config.toml").write_text('[budget]\nrun_ceiling_usd = 9\n')
+    args = build_parser().parse_args(["run", "x", "--repo", str(git_repo)])
+    assert _load_config(args).budget.run_ceiling_usd == 9
+    (git_repo / "claude-orch.toml").write_text('[budget]\nrun_ceiling_usd = 4\n')
+    assert _load_config(args).budget.run_ceiling_usd == 4
+    args = build_parser().parse_args(["run", "x", "--repo", str(git_repo), "--budget", "1.5"])
+    assert _load_config(args).budget.run_ceiling_usd == 1.5
+
+
+def test_cli_init_local(tmp_path, capsys):
+    target = tmp_path / "claude-orch.toml"
+    assert main(["init", "--repo", str(tmp_path)]) == 0
+    assert target.read_text() == cfgmod.example_config_text()
+    target.write_text("# mine\n")
+    assert main(["init", "--repo", str(tmp_path)]) == 1
+    assert "--force" in capsys.readouterr().err
+    assert target.read_text() == "# mine\n"
+    assert main(["init", "--repo", str(tmp_path), "--force"]) == 0
+    assert target.read_text() == cfgmod.example_config_text()
+
+
+def test_cli_init_global(tmp_path, monkeypatch):
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.chdir(tmp_path)
+    target = xdg / "claude-orch" / "config.toml"
+    assert main(["init", "--global"]) == 0
+    assert target.read_text() == cfgmod.example_config_text()
+    assert not (tmp_path / "claude-orch.toml").exists()
+    target.write_text("# mine\n")
+    assert main(["init", "--global"]) == 1
+    assert target.read_text() == "# mine\n"
+    assert main(["init", "--global", "--force"]) == 0
+    assert target.read_text() == cfgmod.example_config_text()
+
+
+def _leftover_run(repo, run_id):
+    from claude_orch.git import GitManager
+    from claude_orch.planning.node import Node, Role
+
+    gm = GitManager(repo, run_id)
+    gm.setup()
+    gm.create_worktree(Node(id="n1", role=Role("impl", "r"), task="t"))
+    return gm
+
+
+def _branches(repo):
+    from conftest import git
+
+    return set(git(repo, "branch", "--format=%(refname:short)").split())
+
+
+def _worktrees(repo):
+    from conftest import git
+
+    return [l for l in git(repo, "worktree", "list", "--porcelain").splitlines() if l.startswith("worktree ")]
+
+
+def test_cli_clean_one_run_then_all(git_repo, capsys):
+    a = _leftover_run(git_repo, "run-a")
+    b = _leftover_run(git_repo, "run-b")
+    assert len(_worktrees(git_repo)) == 5
+    assert main(["clean", "run-a", "--repo", str(git_repo)]) == 0
+    assert not a.worktree_root.exists() and b.worktree_root.exists()
+    assert len(_worktrees(git_repo)) == 3
+    assert {"orch/run-a", "node/run-a/n1"} <= _branches(git_repo)  # kept by default
+    assert main(["clean", "--repo", str(git_repo)]) == 0
+    assert "run-b" in capsys.readouterr().out
+    assert not b.worktree_root.exists()
+    assert len(_worktrees(git_repo)) == 1
+    assert "orch/run-b" in _branches(git_repo)
+    assert main(["clean", "--repo", str(git_repo)]) == 0
+    assert "no leftover worktrees" in capsys.readouterr().out
+
+
+def test_cli_clean_branches_and_stale_dirs(git_repo):
+    import shutil
+
+    a = _leftover_run(git_repo, "run-a")
+    _leftover_run(git_repo, "run-b")
+    # simulate a hard kill that lost the directory but left git's worktree entry
+    shutil.rmtree(a.worktree_for("n1"))
+    assert main(["clean", "--branches", "--repo", str(git_repo)]) == 0
+    assert _branches(git_repo) == {"main"}
+    assert len(_worktrees(git_repo)) == 1
+    assert not (git_repo / ".claude-orch" / "worktrees" / "run-a").exists()
