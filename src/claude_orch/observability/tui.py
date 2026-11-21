@@ -1,10 +1,17 @@
 """Textual TUI: an in-process EventBus observer.
 
-Panes: graph/node status table, the running session's streamed output, a log,
-and a blocking approval panel. The orchestrator runs in a background thread;
-events are marshalled onto the UI thread with ``call_from_thread``. The only
-way the TUI feeds back into the run is ``ApprovalGate.on_user_decision`` (the
-same entry point as ``claude-orch approve``) and ``Orchestrator.stop``.
+Panes: a header with the run's initial prompt, graph/node status table, the
+running session's streamed output, a log, a blocking approval panel, and a text
+input. The orchestrator runs in a background thread; events are marshalled onto
+the UI thread with ``call_from_thread``. The TUI feeds back into the run only
+through thread-safe entry points: ``ApprovalGate.on_user_decision`` (the same
+as ``claude-orch approve``), ``Orchestrator.send_message`` (a queue drained by
+the run loop) and ``Orchestrator.stop``.
+
+Without a ``runner`` the app is interactive: the input asks for the task, and
+the run starts (via ``start(prompt)``) once it is submitted and, if
+``preflight`` returns a warning, confirmed. Afterwards the same input sends
+follow-up messages, each of which becomes a replanning round.
 """
 
 from __future__ import annotations
@@ -17,7 +24,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Footer, Header, RichLog, Static
+from textual.widgets import Button, DataTable, Footer, Header, Input, RichLog, Static
 
 from ..events import (
     ApprovalRequested,
@@ -46,6 +53,13 @@ ACTIVITY_INTERVAL_S = 0.1  # spinner frame interval in the status bar
 SUMMARY_TITLE = "run completed — press q to exit"
 APPROVAL_TITLE = "approval required — [a]pprove / [d]eny / [r]aw JSON"
 APPROVAL_TITLE_RAW = "approval required (raw payload) — [a]pprove / [d]eny / [r]eadable"
+PROMPT_TITLE = "task"
+TASK_PLACEHOLDER = "Describe the task and press Enter to start the run"
+MESSAGE_PLACEHOLDER = "Message the planner (m to focus, Enter to send, Esc to leave)"
+NO_PROMPT = "(no task yet — type it below and press Enter)"
+
+# preflight(prompt) -> (notes to log, confirmation question or None)
+Preflight = Callable[[str], "tuple[list[str], str | None]"]
 
 
 def _compact_attempts(payload: dict[str, Any]) -> dict[str, Any]:
@@ -123,17 +137,22 @@ class OrchApp(App):
     #summary { height: auto; max-height: 60%; border: double $success; padding: 0 1; display: none; }
     #summary.visible { display: block; }
     #status { height: 1; padding: 0 1; background: $boost; }
+    #prompt-header { height: auto; max-height: 8; border: round $primary; padding: 0 1; }
+    #input { height: 3; }
     """
     BINDINGS = [
         Binding("a", "approve", "Approve"),
         Binding("d", "deny", "Deny"),
         Binding("r", "toggle_raw", "Raw JSON"),
+        Binding("m", "focus_input", "Message"),
         Binding("q", "quit_run", "Pause & quit"),
+        Binding("escape", "leave_input", "Leave input", show=False),
     ]
 
     def __init__(
-        self, orch: "Orchestrator", runner: Callable[[], object], title: str = "claude-orch",
-        confirm: str | None = None, notes: list[str] | None = None,
+        self, orch: "Orchestrator", runner: Callable[[], object] | None, title: str = "claude-orch",
+        confirm: str | None = None, notes: list[str] | None = None, prompt: str | None = None,
+        start: Callable[[str], object] | None = None, preflight: Preflight | None = None,
     ) -> None:
         super().__init__()
         self.orch = orch
@@ -142,6 +161,12 @@ class OrchApp(App):
         self.confirm = confirm          # if set, ask before starting the run
         self.notes = list(notes or [])  # shown in the log pane at start-up
         self.cancelled = False          # the user declined ``confirm``
+        self.prompt = prompt            # the run's initial prompt (header pane)
+        self.start_run = start          # interactive mode: start(prompt) runs the orchestrator
+        self.preflight = preflight      # interactive mode: checks on the submitted prompt
+        self.awaiting_task = runner is None  # the input asks for the task, no run yet
+        self.messages_sent: list[str] = []
+        self._started = False           # bus subscription and timers are set up
         self.pending: list[ApprovalRequested] = []
         self.show_raw = False           # approval panel shows the raw JSON payload
         self.current_node: str | None = None
@@ -155,6 +180,7 @@ class OrchApp(App):
     # --- layout --------------------------------------------------------
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
+        yield Static(Text(self.prompt or NO_PROMPT), id="prompt-header")
         yield Static("starting…", id="status")
         with Vertical():
             with VerticalScroll(id="summary"):
@@ -165,6 +191,7 @@ class OrchApp(App):
                 yield DataTable(id="graph", cursor_type="row", zebra_stripes=True)
                 yield RichLog(id="output", wrap=True, markup=False, max_lines=5000)
             yield RichLog(id="log", wrap=True, markup=False, max_lines=2000)
+        yield Input(placeholder=TASK_PLACEHOLDER if self.awaiting_task else MESSAGE_PLACEHOLDER, id="input")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -175,9 +202,15 @@ class OrchApp(App):
         self.query_one("#log").border_title = "log"
         self.query_one("#approval").border_title = APPROVAL_TITLE
         self.query_one("#summary").border_title = SUMMARY_TITLE
+        self.query_one("#prompt-header").border_title = PROMPT_TITLE
         self._ui_thread = threading.get_ident()
         for note in self.notes:
             self._log(note, "warning")
+        if self.awaiting_task:
+            self.query_one("#status", Static).update("waiting for a task…")
+            self.query_one("#input", Input).focus()
+            return
+        self.query_one("#graph").focus()  # keep a/d/r/q bindings live; `m` focuses the input
         if self.confirm:
             self.query_one("#status", Static).update("waiting for confirmation…")
             self.push_screen(ConfirmScreen(self.confirm, "uncommitted / out-of-repo files"),
@@ -188,16 +221,106 @@ class OrchApp(App):
     def _on_confirm(self, proceed: bool | None) -> None:
         if proceed:
             self._start_runner()
+        elif self.start_run is not None:  # interactive: back to editing the task
+            self._log("not started; edit the task and press Enter again (ctrl+q quits)", "warning")
+            inp = self.query_one("#input", Input)
+            inp.value = self.prompt or ""
+            self.prompt = None
+            self._set_prompt_header()
+            self.awaiting_task = True
+            inp.placeholder = TASK_PLACEHOLDER
+            self.query_one("#status", Static).update("waiting for a task…")
+            inp.focus()
         else:
             self.cancelled = True
             self.exit()
 
     def _start_runner(self) -> None:
-        self.orch.bus.subscribe(self._from_thread)
+        """Start ``self.runner`` on a fresh orchestrator thread."""
+        if not self._started:
+            self._started = True
+            self.orch.bus.subscribe(self._from_thread)
+            self.set_interval(1.0, self._refresh_status)
+            self.set_interval(ACTIVITY_INTERVAL_S, self._tick_activity)
         self.thread = threading.Thread(target=self._run, name="orchestrator", daemon=True)
         self.thread.start()
-        self.set_interval(1.0, self._refresh_status)
-        self.set_interval(ACTIVITY_INTERVAL_S, self._tick_activity)
+
+    # --- prompt and follow-up input -------------------------------------
+    def prompt_text(self) -> str:
+        """The run's initial prompt: as given, else from the orchestrator's run record."""
+        if self.prompt:
+            return self.prompt
+        run = self.orch.run
+        return run.prompt if run is not None and run.prompt else ""
+
+    def _set_prompt_header(self) -> None:
+        self.query_one("#prompt-header", Static).update(Text(self.prompt_text() or NO_PROMPT))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        if not text:
+            self.bell()
+            return
+        event.input.value = ""
+        if self.awaiting_task:
+            self._submit_task(text)
+        else:
+            self._send_message(text)
+
+    def _submit_task(self, prompt: str) -> None:
+        """Interactive mode: the user submitted the task; check it, then start the run."""
+        assert self.start_run is not None
+        self.awaiting_task = False
+        self.prompt = prompt
+        self._set_prompt_header()
+        inp = self.query_one("#input", Input)
+        inp.placeholder = MESSAGE_PLACEHOLDER
+        self.query_one("#graph").focus()
+        start = self.start_run
+        self.runner = lambda: start(prompt)
+        question: str | None = None
+        if self.preflight is not None:
+            try:
+                notes, question = self.preflight(prompt)
+            except Exception as e:  # noqa: BLE001 - a failed check must not kill the UI
+                notes, question = [f"could not check the prompt's files: {e}"], None
+            for note in notes:
+                self._log(note, "warning")
+        if question:
+            self.query_one("#status", Static).update("waiting for confirmation…")
+            self.push_screen(ConfirmScreen(question, "uncommitted / out-of-repo files"), self._on_confirm)
+            return
+        self._start_runner()
+
+    def _send_message(self, text: str) -> None:
+        """Follow-up message: queue it for the orchestrator loop (thread-safe)."""
+        o = self.orch
+        running = self.thread is not None and self.thread.is_alive()
+        status = o.run.status if o.run is not None else None
+        if not running and status not in ("paused", "halted"):
+            why = "the run has completed" if status == "completed" else "no run is active"
+            self._log(f"message not sent: {why}", "warning")
+            return
+        o.send_message(text)
+        self.messages_sent.append(text)
+        self._log(f"you: {text}", "info")
+        if running:
+            when = "after the pending approval" if self.pending else "at the next safe point"
+            self._log(f"message queued; the planner will consider it {when}", "info")
+        else:  # stopped (paused/halted): resume the run, which handles the message first
+            run_id = o.run.run_id
+            o.cancel.clear()
+            self.runner = lambda: o.resume(run_id)
+            self._log(f"resuming run {run_id} to handle the message", "info")
+            self._start_runner()
+        self.query_one("#graph").focus()
+
+    def action_focus_input(self) -> None:
+        self.query_one("#input", Input).focus()
+
+    def action_leave_input(self) -> None:
+        if self.focused is self.query_one("#input"):
+            self.query_one("#graph").focus()
 
     def _run(self) -> None:
         try:
@@ -223,6 +346,9 @@ class OrchApp(App):
     # --- event handling -----------------------------------------------
     def _on_event(self, event: Event) -> None:
         self.activity.on_event(event)
+        if not self.prompt and self.orch.run is not None and self.orch.run.prompt:
+            self.prompt = self.orch.run.prompt
+            self._set_prompt_header()
         if isinstance(event, (PhaseStarted, PhaseEnded)):
             self._refresh_status()
             return
@@ -339,7 +465,11 @@ class OrchApp(App):
         status = self.orch.run.status if self.orch.run else "?"
         if status == "completed":
             self._show_summary()
-        self._log(f"orchestrator stopped ({status}). press q to exit.", "info")
+        left = self.orch.pending_messages()
+        if left:
+            self._log(f"{left} message(s) were not handled before the run stopped", "warning")
+        hint = "; send a message to resume it" if status in ("paused", "halted") else ""
+        self._log(f"orchestrator stopped ({status}). press q to exit{hint}.", "info")
 
     def _show_summary(self) -> None:
         """Fill and reveal the completion pane (built from the store and git)."""

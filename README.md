@@ -26,6 +26,7 @@ It needs Python ≥ 3.11, git, and an authenticated `claude` CLI.
 ```sh
 cd /path/to/repo
 claude-orch init                             # writes ./claude-orch.toml; set budget.run_ceiling_usd
+claude-orch                                  # open the TUI and type the task (same as `claude-orch tui`)
 claude-orch run "add input validation to the signup form, with tests"
 claude-orch run "..." --budget 3 --no-tui    # plain console output instead of the TUI
 claude-orch run "implement docs/spec.md" -y  # skip the uncommitted-file confirmation
@@ -52,7 +53,25 @@ mentions, such as a design document, are listed in every node's context. The
 planner aims for at most `[planning] max_nodes` nodes (default 8).
 
 TUI keys: `a` approve, `d` deny, `r` toggle the raw JSON payload of the
-current approval, `q` pause and quit. You can resume a paused run later.
+current approval, `m` focus the message input (`Esc` leaves it), `q` pause and
+quit. You can resume a paused run later.
+
+`claude-orch` with no arguments, `claude-orch tui`, or `claude-orch run`
+without a prompt opens the TUI with a text input: type the task and press
+Enter to start the run. The uncommitted-file check runs on the submitted task
+and asks for confirmation in a dialog; declining puts the task back in the
+input for editing. `tui` takes the same `--repo`, `--config`, `--budget` and
+`-y` options as `run`. The run's initial prompt is always shown in a header
+pane, including for resumed runs.
+
+While a run is going, the same input sends follow-up messages. Each one is
+queued and, at the run loop's next safe point (between nodes, once a pending
+approval is settled), becomes a replanning round with your text as context.
+The planner's proposed changes go through the normal approval policy.
+User-initiated replans count toward `replans_used` but are not refused by
+`max_replans`. Sending a message to a paused or halted run resumes it (like
+`claude-orch resume`) and handles the message first; a completed run does not
+accept messages.
 
 Approval requests are shown as readable text in the TUI, the `--no-tui`
 console, `claude-orch status RUN_ID` and notifications: a plan lists each node

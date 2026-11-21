@@ -98,19 +98,22 @@ a self-contained task. Paths are relative to the repository root.
   - shown in a dedicated TUI pane when the run completes, printed after the
     TUI exits and at the end of `--no-tui` runs, and printed by
     `claude-orch status <run_id>` for completed runs.
-
-### Planned — next update
-
-#### Interactive prompt in the TUI
-- `claude-orch` with no prompt, or a new `claude-orch tui` command, opens the
-  TUI with a text input for the task, like interactive Claude Code. The run
-  starts when the prompt is submitted.
-- Always show the run's initial prompt in the TUI, e.g. in a header pane. This
-  applies to resumed runs too.
-- Let the user send follow-up messages while a run is going or paused. The
-  first version may treat a message as a replan trigger with the user's text
-  as context (`Orchestrator.request_replan`). Each message goes through the
-  normal approval policy.
+- **Interactive prompt in the TUI:** `claude-orch` with no arguments, the new
+  `claude-orch tui` command, or `claude-orch run` without a prompt opens the
+  TUI with a text input for the task. The run starts when the task is
+  submitted. The uncommitted-file check and config layering are the same as
+  for `run PROMPT` (`cli.py`, `_check_prompt`); its warning is a confirmation
+  dialog, and declining puts the task back in the input.
+  - a header pane always shows the run's initial prompt; for resumed runs it
+    is loaded from the StateStore.
+  - follow-up messages: while a run is going (or paused/halted), the same
+    input (`m` to focus) sends a message. `Orchestrator.send_message` queues
+    it thread-safely; the run loop drains the queue at its next safe point and
+    calls `request_replan(trigger, user_message=text)` (new keyword), which
+    passes the text to the planner. Proposed changes go through the normal
+    approval policy. User-initiated replans count toward `replans_used` but
+    are not refused by `max_replans`. A message to a paused or halted run
+    resumes it; completed runs do not accept messages.
 
 ### Planned — later
 

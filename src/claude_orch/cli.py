@@ -1,4 +1,7 @@
-"""claude-orch command-line entry point: run / resume / status / approve / init / clean."""
+"""claude-orch command-line entry point: run / tui / resume / status / approve / init / clean.
+
+``claude-orch`` with no arguments (or ``run`` without a prompt) is ``claude-orch tui``.
+"""
 
 from __future__ import annotations
 
@@ -80,8 +83,12 @@ def _ask_yes_no(question: str) -> bool:
     return answer.strip().lower() in ("y", "yes")
 
 
-def _drive(cfg: cfgmod.Config, args: argparse.Namespace, action: Callable[["Orchestrator"], object],  # noqa: F821
-           confirm: str | None = None, notes: list[str] | None = None) -> int:
+def _drive(cfg: cfgmod.Config, args: argparse.Namespace,
+           action: Callable[["Orchestrator"], object] | None,  # noqa: F821
+           confirm: str | None = None, notes: list[str] | None = None, prompt: str | None = None,
+           preflight: Callable[[str], tuple[list[str], str | None]] | None = None) -> int:
+    """Run ``action`` under the TUI or the console. ``action=None`` is the interactive
+    TUI: it asks for the task, checks it with ``preflight`` and starts the run itself."""
     from .observability import NotificationService, backends_from_config
     from .orchestrator import Orchestrator
 
@@ -102,12 +109,19 @@ def _drive(cfg: cfgmod.Config, args: argparse.Namespace, action: Callable[["Orch
     else:
         from .observability.tui import OrchApp
 
-        app = OrchApp(orch, lambda: action(orch), confirm=confirm, notes=notes)
+        if action is None:
+            app = OrchApp(orch, None, notes=notes, start=orch.start, preflight=preflight)
+        else:
+            app = OrchApp(orch, lambda: action(orch), confirm=confirm, notes=notes,
+                          prompt=prompt or getattr(args, "prompt", None))
         app.run()
         orch.stop()
         if app.cancelled:
             print("cancelled; no run was started.")
             return 1
+        if app.thread is None:
+            print("no run was started.")
+            return 0
         t = app.thread
         if t is not None and t.is_alive():
             print("waiting for the current session to reach a safe point (Ctrl-C to abort)…", flush=True)
@@ -146,6 +160,16 @@ def _print_completion_summary(store, run_id: str, repo_path: Path | None = None)
     print(text, flush=True)
 
 
+def _check_prompt(prompt: str, cfg: cfgmod.Config, yes: bool) -> tuple[list[str], str | None]:
+    """Notes to show and, unless ``yes``, the warning to confirm for files the prompt names."""
+    from .prompt_files import format_dirty_note, format_warning, scan_prompt
+
+    scan = scan_prompt(prompt, cfg.repo_path)
+    notes = [format_dirty_note(scan)] if scan.dirty else []
+    warning = format_warning(scan) if scan.warnings and not yes else None
+    return notes, warning
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     cfg = _load_config(args)
     try:
@@ -153,17 +177,21 @@ def cmd_run(args: argparse.Namespace) -> int:
     except cfgmod.ConfigError as e:
         print(f"error: {e} (set it in claude-orch.toml or pass --budget)", file=sys.stderr)
         return 2
-    confirm: str | None = None
-    notes: list[str] = []
-    from .prompt_files import format_dirty_note, format_warning, scan_prompt
+    if not getattr(args, "prompt", None):  # interactive: the TUI asks for the task
+        if getattr(args, "no_tui", False):
+            print("error: a prompt is required with --no-tui", file=sys.stderr)
+            return 2
 
-    scan = scan_prompt(args.prompt, cfg.repo_path)
-    if scan.dirty:
-        note = format_dirty_note(scan)
+        def preflight(prompt: str) -> tuple[list[str], str | None]:
+            notes, warning = _check_prompt(prompt, cfg, args.yes)
+            return notes, (warning + "\n\nContinue anyway?") if warning else None
+
+        return _drive(cfg, args, None, preflight=preflight)
+    confirm: str | None = None
+    notes, warning = _check_prompt(args.prompt, cfg, args.yes)
+    for note in notes:
         print(note, file=sys.stderr)
-        notes.append(note)
-    if scan.warnings and not args.yes:
-        warning = format_warning(scan)
+    if warning:
         if args.no_tui:
             print(warning, file=sys.stderr)
             if not _ask_yes_no("Continue anyway?"):
@@ -178,13 +206,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
     cfg = _load_config(args)
     store = SqliteStateStore(cfg.db_path)
     try:
-        store.get_run(args.run_id)
+        prompt = store.get_run(args.run_id).prompt  # shown in the TUI's header pane
     except RunNotFound:
         print(f"error: no run {args.run_id} in {cfg.db_path}", file=sys.stderr)
         return 2
     finally:
         store.close()
-    return _drive(cfg, args, lambda o: o.resume(args.run_id))
+    return _drive(cfg, args, lambda o: o.resume(args.run_id), prompt=prompt)
 
 
 def _open_store(args: argparse.Namespace) -> SqliteStateStore | None:
@@ -320,7 +348,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="claude-orch", description="Orchestrate graphs of headless Claude Code sessions.")
     p.add_argument("--version", action="version", version=f"claude-orch {__version__}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd")  # no command: interactive TUI (see main)
 
     def common(sp: argparse.ArgumentParser, config: bool = True) -> None:
         sp.add_argument("--repo", help="repository to operate on (default: current directory)")
@@ -331,15 +359,23 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--no-tui", action="store_true", help="plain console output instead of the TUI")
         sp.add_argument("-v", "--verbose", action="store_true", help="debug logging to .claude-orch/claude-orch.log")
 
-    sp = sub.add_parser("run", help="start a new run")
-    sp.add_argument("prompt")
-    sp.add_argument("--budget", type=float, help="run-level cost ceiling in USD (overrides config)")
-    sp.add_argument("-y", "--yes", action="store_true",
-                    help="don't ask for confirmation when the prompt references uncommitted, "
-                         "untracked or out-of-repo files")
-    common(sp)
+    def run_opts(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--budget", type=float, help="run-level cost ceiling in USD (overrides config)")
+        sp.add_argument("-y", "--yes", action="store_true",
+                        help="don't ask for confirmation when the prompt references uncommitted, "
+                             "untracked or out-of-repo files")
+        common(sp)
+
+    sp = sub.add_parser("run", help="start a new run (without a prompt: like `tui`)")
+    sp.add_argument("prompt", nargs="?", help="the task; omit it to type it in the TUI")
+    run_opts(sp)
     drive(sp)
     sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser("tui", help="open the TUI, type the task, and start the run (the default)")
+    run_opts(sp)
+    sp.add_argument("-v", "--verbose", action="store_true", help="debug logging to .claude-orch/claude-orch.log")
+    sp.set_defaults(func=cmd_run, prompt=None, no_tui=False)
 
     sp = sub.add_parser("resume", help="resume a run from persisted state")
     sp.add_argument("run_id")
@@ -377,7 +413,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd is None:  # bare `claude-orch` (global flags only): the interactive TUI
+        args = parser.parse_args(["tui"])
     return args.func(args)
 
 

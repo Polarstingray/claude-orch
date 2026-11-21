@@ -10,6 +10,7 @@ resolved while the orchestrator was down without applying it twice.
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -92,6 +93,8 @@ class Orchestrator:
         self.worker = WorkerSessionRunner(self.cli, config.model, timeout)
         self.resolver = ConflictResolverSessionRunner(self.cli, config.model, timeout)
         self.cancel = threading.Event()
+        # follow-up messages from the user (any thread -> drained by the run loop)
+        self._messages: queue.SimpleQueue[str] = queue.SimpleQueue()
 
         self.run: RunRecord | None = None
         self.graph: Graph = Graph()
@@ -143,6 +146,35 @@ class Orchestrator:
     def stop(self) -> None:
         """Ask the loop to stop at the next safe point (used by the TUI on quit)."""
         self.cancel.set()
+
+    def send_message(self, text: str) -> bool:
+        """Queue a follow-up message from the user. Safe to call from any thread.
+
+        The message is not acted on here: the run loop drains the queue at its
+        next safe point (between nodes, after any pending approval is settled)
+        and turns each message into a replanning round with the text as context
+        (``request_replan(..., user_message=text)``). Every proposed change then
+        goes through the normal approval policy. Returns False for blank text.
+        """
+        text = text.strip()
+        if not text:
+            return False
+        self._messages.put(text)
+        return True
+
+    def pending_messages(self) -> int:
+        """Number of queued follow-up messages not yet handled (approximate)."""
+        return self._messages.qsize()
+
+    def _drain_messages(self) -> None:
+        """Run loop only: replan once per queued user message, in arrival order."""
+        while not self.cancel.is_set() and self.status is not RunStatus.HALTED:
+            try:
+                text = self._messages.get_nowait()
+            except queue.Empty:
+                return
+            self._log(f"message from the user: {text}")
+            self.request_replan(ReplanTrigger("message from the user"), user_message=text)
 
     def _init_subsystems(self, run: RunRecord) -> None:
         self.run = run
@@ -361,6 +393,9 @@ class Orchestrator:
     def run_loop(self) -> RunStatus:
         while not self.cancel.is_set():
             if self.status is RunStatus.HALTED:
+                break
+            self._drain_messages()
+            if self.cancel.is_set() or self.status is RunStatus.HALTED:
                 break
             if self.graph.is_complete():
                 self._complete()
@@ -621,10 +656,19 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # replanning
     # ------------------------------------------------------------------
-    def request_replan(self, trigger: ReplanTrigger) -> bool:
-        """Bounded replanning round. Returns True if any change was applied."""
+    def request_replan(self, trigger: ReplanTrigger, user_message: str | None = None) -> bool:
+        """Bounded replanning round. Returns True if any change was applied.
+
+        ``user_message`` is a follow-up message typed by the user; it is passed
+        to the planner as part of the trigger. Such user-initiated rounds are
+        counted in ``replans_used`` but are not refused by ``max_replans``,
+        which only bounds automatic replanning. Proposed changes go through the
+        approval policy either way.
+        """
         assert self.run is not None and self.git is not None and self.budget is not None
-        if self.run.replans_used >= self.config.max_replans:
+        if user_message is not None:
+            trigger.detail = {**trigger.detail, "user_message": user_message}
+        elif self.run.replans_used >= self.config.max_replans:
             self._log("replan limit reached; not replanning", "warning")
             return False
         self.run.replans_used += 1
