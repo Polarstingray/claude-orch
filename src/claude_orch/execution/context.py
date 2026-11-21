@@ -91,3 +91,27 @@ def build_dependency_summary(
     if len(text) > MAX_SUMMARY_CHARS:
         text = text[:MAX_SUMMARY_CHARS] + "\n...[context truncated]"
     return text
+
+
+MAX_REFERENCED_FILES = 30
+
+
+def build_referenced_files_section(paths: Iterable[str]) -> str:
+    """List repository files the run prompt mentions, so every node knows they exist.
+
+    Nodes see only their own task and their dependencies' summaries; without this
+    a node has no way to know a source spec or design document exists.
+    """
+    paths = list(dict.fromkeys(paths))
+    if not paths:
+        return ""
+    shown = paths[:MAX_REFERENCED_FILES]
+    lines = [
+        "The run prompt refers to these files in the repository. They are present in",
+        "your worktree (paths relative to its root); read any that are relevant to your",
+        "task, e.g. as the source specification:",
+    ]
+    lines += [f"- `{p}`" for p in shown]
+    if len(paths) > len(shown):
+        lines.append(f"- ...and {len(paths) - len(shown)} more")
+    return "\n".join(lines)

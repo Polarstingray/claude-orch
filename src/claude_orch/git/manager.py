@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
+from ..events import PHASE_CONFLICT_RESOLUTION, PHASE_MERGING, EventBus, phase
 from ..execution.session import SessionContext, SessionResult
 from ..types import ApprovalKind, PermissionTier
 
@@ -48,7 +49,10 @@ class MergeResult:
 
 
 class GitManager:
-    def __init__(self, repo_path: Path, run_id: str, state_dir: Path | None = None) -> None:
+    def __init__(
+        self, repo_path: Path, run_id: str, state_dir: Path | None = None, bus: EventBus | None = None,
+    ) -> None:
+        self.bus = bus  # if set, merges and conflict resolution publish phase events
         self.repo = Path(repo_path).resolve()
         self.run_id = run_id
         self.state_dir = Path(state_dir) if state_dir else self.repo / STATE_DIR_NAME
@@ -114,6 +118,11 @@ class GitManager:
             self._git("reset", "-q", "--hard", cwd=self.integration_dir, check=False)
         return base
 
+    def current_branch(self) -> str | None:
+        """The branch checked out in the user's repo, or None when HEAD is detached."""
+        out = self._git("symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
+        return out or None
+
     def integration_head(self) -> str:
         return self._git("rev-parse", self.integration_branch).stdout.strip()
 
@@ -157,6 +166,10 @@ class GitManager:
         return [l for l in out.splitlines() if l.strip()]
 
     def merge_to_integration(self, node: "Node") -> MergeResult:
+        with phase(self.bus, self.run_id, PHASE_MERGING, node.id):
+            return self._merge_to_integration(node)
+
+    def _merge_to_integration(self, node: "Node") -> MergeResult:
         branch = self.branch_for(node.id)
         ahead = self._git("rev-list", "--count", f"{self.integration_branch}..{branch}").stdout.strip()
         if ahead == "0":
@@ -207,7 +220,8 @@ class GitManager:
                 "integration_branch": self.integration_branch,
             },
         )
-        result = resolver.run(ctx)
+        with phase(self.bus, self.run_id, PHASE_CONFLICT_RESOLUTION, node.id):
+            result = resolver.run(ctx)
         leftover = self._has_markers(merge.conflicted_files)
         if result.succeeded and not leftover:
             self._git("add", "-A", cwd=self.integration_dir)
@@ -258,3 +272,32 @@ class GitManager:
             self.worktree_root.rmdir()
         except OSError:
             pass
+
+
+def clean_worktrees(
+    repo_path: Path, run_id: str | None = None, branches: bool = False, state_dir: Path | None = None,
+) -> list[str]:
+    """Remove leftover worktrees under ``.claude-orch/worktrees/`` and prune git's list.
+
+    Cleans every run found there, or only ``run_id``. With ``branches``, the
+    run's ``orch/<run_id>`` and ``node/<run_id>/*`` branches are deleted too;
+    otherwise they are kept. Returns the run ids that were cleaned.
+    """
+    repo = Path(repo_path).resolve()
+    root = (Path(state_dir) if state_dir else repo / STATE_DIR_NAME) / "worktrees"
+    if run_id is not None:
+        run_ids = [run_id]
+    else:
+        run_ids = sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+    for rid in run_ids:
+        gm = GitManager(repo, rid, state_dir=state_dir)
+        gm.release()
+        if gm.worktree_root.exists():
+            shutil.rmtree(gm.worktree_root, ignore_errors=True)
+        if branches:
+            refs = gm._git("for-each-ref", "--format=%(refname:short)", f"refs/heads/node/{rid}/").stdout
+            for branch in [gm.integration_branch, *refs.split()]:
+                if gm._branch_exists(branch):
+                    gm._git("branch", "-D", branch, check=False)
+    subprocess.run(["git", "worktree", "prune"], cwd=repo, capture_output=True, text=True)
+    return run_ids

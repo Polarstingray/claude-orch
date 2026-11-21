@@ -105,8 +105,10 @@ acyclic graph of headless Claude Code sessions run strictly one at a time. You
 only read and reason about the repository; you never edit it."""
 
 INITIAL_INSTRUCTIONS = """\
-Decompose the task below into a small graph of sub-task nodes (prefer 1-8 nodes;
-a trivial task may be a single node). For each node give:
+Decompose the task below into a small graph of sub-task nodes (prefer 1-{max_nodes}
+nodes and never more than {max_nodes}; a trivial task may be a single node). If the
+task refers to files in the repository (e.g. a design document or spec), read them
+and mention them in the tasks of the nodes that need them. For each node give:
 - "id": short kebab-case unique id
 - "role": {{"name", "system_prompt"}} — an ad hoc role you invent for this node
 - "task": precise, self-contained instructions (the node sees only this task plus
@@ -239,8 +241,12 @@ def describe_graph(graph: Graph) -> str:
     return json.dumps(rows, indent=2)
 
 
+DEFAULT_MAX_NODES = 8
+
+
 class PlannerSession(SessionRunner):
     last_result: SessionResult | None = None
+    max_nodes: int = DEFAULT_MAX_NODES
 
     def effective_tier(self, context: SessionContext) -> PermissionTier:
         return PermissionTier.READ_ONLY  # planners never edit
@@ -251,7 +257,8 @@ class PlannerSession(SessionRunner):
     def build_command(self, context: SessionContext) -> str:
         mode = context.extra.get("mode", "initial")
         if mode == "initial":
-            return INITIAL_INSTRUCTIONS.format(task=context.task)
+            max_nodes = int(context.extra.get("max_nodes") or self.max_nodes)
+            return INITIAL_INSTRUCTIONS.format(task=context.task, max_nodes=max_nodes)
         return REPLAN_INSTRUCTIONS.format(
             task=context.task, trigger=context.extra.get("trigger", ""),
             graph=context.extra.get("graph", "[]"),

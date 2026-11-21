@@ -10,13 +10,17 @@ resolved while the orchestrator was down without applying it twice.
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .budget import BudgetTracker
 from .config import Config
 from .events import (
+    PHASE_NODE,
+    PHASE_PLANNING,
     EventBus,
     GraphUpdated,
     LogLine,
@@ -28,6 +32,7 @@ from .events import (
     RunStatusChanged,
     SessionOutput,
     VerificationMismatch,
+    phase,
 )
 from .execution import ArtifactManager, ClaudeCli, SessionContext, WorkerSessionRunner
 from .execution.context import build_dependency_summary
@@ -38,6 +43,7 @@ from .persistence import ArtifactRecord, RunRecord, SqliteStateStore, StateStore
 from .planning import Attempt, Graph, GraphChange, GraphError, Node, change_from_log_entry
 from .planning.changes import AddNodeChange
 from .planning.planner import PlannerError, PlannerSession, ReplanTrigger
+from .prompt_files import referenced_repo_paths
 from .types import (
     ApprovalKind,
     ChangeDecision,
@@ -80,12 +86,15 @@ class Orchestrator:
         self.cli = cli or ClaudeCli(config.claude_bin)
         self.gate = ApprovalGate(self.store, self.bus, config.approval_policy)
         self.permissions = PermissionManager(self.gate)
-        self.verifier = VerificationEngine()
+        self.verifier = VerificationEngine(bus=self.bus)
         timeout = config.session_timeout_s
         self.planner = PlannerSession(self.cli, config.model, timeout)
+        self.planner.max_nodes = config.planning.max_nodes
         self.worker = WorkerSessionRunner(self.cli, config.model, timeout)
         self.resolver = ConflictResolverSessionRunner(self.cli, config.model, timeout)
         self.cancel = threading.Event()
+        # follow-up messages from the user (any thread -> drained by the run loop)
+        self._messages: queue.SimpleQueue[str] = queue.SimpleQueue()
 
         self.run: RunRecord | None = None
         self.graph: Graph = Graph()
@@ -138,9 +147,38 @@ class Orchestrator:
         """Ask the loop to stop at the next safe point (used by the TUI on quit)."""
         self.cancel.set()
 
+    def send_message(self, text: str) -> bool:
+        """Queue a follow-up message from the user. Safe to call from any thread.
+
+        The message is not acted on here: the run loop drains the queue at its
+        next safe point (between nodes, after any pending approval is settled)
+        and turns each message into a replanning round with the text as context
+        (``request_replan(..., user_message=text)``). Every proposed change then
+        goes through the normal approval policy. Returns False for blank text.
+        """
+        text = text.strip()
+        if not text:
+            return False
+        self._messages.put(text)
+        return True
+
+    def pending_messages(self) -> int:
+        """Number of queued follow-up messages not yet handled (approximate)."""
+        return self._messages.qsize()
+
+    def _drain_messages(self) -> None:
+        """Run loop only: replan once per queued user message, in arrival order."""
+        while not self.cancel.is_set() and self.status is not RunStatus.HALTED:
+            try:
+                text = self._messages.get_nowait()
+            except queue.Empty:
+                return
+            self._log(f"message from the user: {text}")
+            self.request_replan(ReplanTrigger("message from the user"), user_message=text)
+
     def _init_subsystems(self, run: RunRecord) -> None:
         self.run = run
-        self.git = GitManager(self.config.repo_path, run.run_id, self.config.state_dir)
+        self.git = GitManager(self.config.repo_path, run.run_id, self.config.state_dir, bus=self.bus)
         self.artifacts = ArtifactManager(self.config.state_dir, run.run_id)
 
     # ------------------------------------------------------------------
@@ -156,6 +194,7 @@ class Orchestrator:
         self._init_subsystems(run)
         assert self.git is not None
         run.base_ref = self.git.setup()
+        run.base_branch = self.git.current_branch()
         run.integration_branch = self.git.integration_branch
         self.store.create_run(run)
         self.budget = BudgetTracker(
@@ -206,7 +245,8 @@ class Orchestrator:
                 )
                 self.planner.last_result = None
                 try:
-                    nodes = self.planner.propose_initial_graph(ctx)
+                    with phase(self.bus, self.run.run_id, PHASE_PLANNING):
+                        nodes = self.planner.propose_initial_graph(ctx)
                     self._record_cost(None, self.planner.last_result)
                     return nodes
                 except PlannerError as e:
@@ -224,6 +264,16 @@ class Orchestrator:
             if not ok:
                 return None
 
+    def _referenced_files(self, worktree: Path | None = None) -> list[str]:
+        """Repo files mentioned in the run prompt that exist in ``worktree``."""
+        if self.run is None:
+            return []
+        try:
+            return referenced_repo_paths(self.run.prompt, self.config.repo_path, worktree)
+        except Exception as e:  # noqa: BLE001 - best effort; never fail a node over this
+            self._log(f"could not detect files referenced by the prompt: {e}", "warning")
+            return []
+
     def _approve_plan(self) -> bool:
         """Batched plan-time escalation (and custom-check) approval."""
         nodes = list(self.graph.nodes.values())
@@ -234,9 +284,16 @@ class Orchestrator:
             f"- {n.id} [{n.role.name}] tier={(n.requested_tier or n.permission_tier).value}"
             f" deps={n.dependencies}: {n.task[:160]}" for n in self.graph.topological_order()
         )
-        req = self.permissions.request_batch_escalation(
-            self.run_id, nodes, summary, extra={"checks": checks} if checks else None
-        )
+        plan = [
+            {"id": n.id, "role": n.role.name, "task": n.task, "dependencies": list(n.dependencies),
+             "permission_tier": n.permission_tier.value,
+             "requested_tier": n.requested_tier.value if n.requested_tier else None}
+            for n in self.graph.topological_order()
+        ]
+        extra: dict = {"plan": plan}
+        if checks:
+            extra["checks"] = checks
+        req = self.permissions.request_batch_escalation(self.run_id, nodes, summary, extra=extra)
         if req is None:
             return True
         self._set_status(RunStatus.AWAITING_APPROVAL)
@@ -337,6 +394,9 @@ class Orchestrator:
         while not self.cancel.is_set():
             if self.status is RunStatus.HALTED:
                 break
+            self._drain_messages()
+            if self.cancel.is_set() or self.status is RunStatus.HALTED:
+                break
             if self.graph.is_complete():
                 self._complete()
                 break
@@ -427,10 +487,12 @@ class Orchestrator:
                 artifacts_dir=self.artifacts.node_dir(node.id),
                 max_budget_usd=self.budget.remaining_for(node.id),
                 extra={"run_prompt": self.run.prompt if self.run else "",
+                       "referenced_files": self._referenced_files(workdir),
                        "previous_failures": self._previous_failures(node)},
                 on_output=self._output_cb(node.id),
             )
-            result = self.worker.run(ctx)
+            with phase(self.bus, self.run_id, PHASE_NODE, node.id):
+                result = self.worker.run(ctx)
         except GitError as e:
             workdir = None
             result = SessionResult("infrastructure_failure", error=f"git: {e}")
@@ -446,7 +508,7 @@ class Orchestrator:
         vr = self.verifier.verify(node, result, VerifyEnv(
             workdir=workdir or self.git.integration_dir, base_ref=base,
             artifacts_dir=self.artifacts.node_dir(node.id),
-        ))
+        ), run_id=self.run_id)
         if vr.mismatch:
             self.bus.publish(VerificationMismatch(self.run_id, node_id=node.id, detail=vr.detail))
             self._log(f"node {node.id}: {vr.detail}", "warning")
@@ -594,10 +656,19 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # replanning
     # ------------------------------------------------------------------
-    def request_replan(self, trigger: ReplanTrigger) -> bool:
-        """Bounded replanning round. Returns True if any change was applied."""
+    def request_replan(self, trigger: ReplanTrigger, user_message: str | None = None) -> bool:
+        """Bounded replanning round. Returns True if any change was applied.
+
+        ``user_message`` is a follow-up message typed by the user; it is passed
+        to the planner as part of the trigger. Such user-initiated rounds are
+        counted in ``replans_used`` but are not refused by ``max_replans``,
+        which only bounds automatic replanning. Proposed changes go through the
+        approval policy either way.
+        """
         assert self.run is not None and self.git is not None and self.budget is not None
-        if self.run.replans_used >= self.config.max_replans:
+        if user_message is not None:
+            trigger.detail = {**trigger.detail, "user_message": user_message}
+        elif self.run.replans_used >= self.config.max_replans:
             self._log("replan limit reached; not replanning", "warning")
             return False
         self.run.replans_used += 1
@@ -610,7 +681,8 @@ class Orchestrator:
         )
         self.planner.last_result = None
         try:
-            changes = self.planner.propose_changes(ctx, trigger, self.graph)
+            with phase(self.bus, self.run_id, PHASE_PLANNING):
+                changes = self.planner.propose_changes(ctx, trigger, self.graph)
             self._record_cost(None, self.planner.last_result)
         except PlannerError as e:
             self._record_cost(None, self.planner.last_result)

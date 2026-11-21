@@ -20,6 +20,7 @@ from typing import Any
 
 from ..config import NotificationConfig
 from ..events import ApprovalRequested, Event, EventBus, RunCompleted
+from .format import summarize_approval
 
 log = logging.getLogger(__name__)
 
@@ -97,10 +98,14 @@ def backends_from_config(cfg: NotificationConfig) -> list[NotificationBackend]:
     return backends
 
 
-def _short(payload: dict[str, Any], limit: int = 600) -> str:
-    keep = {k: v for k, v in payload.items() if k not in ("attempts", "handled", "change")}
-    text = json.dumps(keep, default=str)
-    return text if len(text) <= limit else text[:limit] + "…"
+#: max characters of readable summary in a notification body (desktop
+#: notifiers and phone push services truncate long bodies badly)
+SUMMARY_LIMIT = 600
+
+
+def _short(kind: str, title: str, payload: dict[str, Any], limit: int = SUMMARY_LIMIT) -> str:
+    """Readable approval summary (same text as the TUI/console), line-truncated."""
+    return summarize_approval(kind, title, payload, limit)
 
 
 class NotificationService:
@@ -119,7 +124,7 @@ class NotificationService:
         if isinstance(event, ApprovalRequested):
             repo = f" --repo {self.repo_path}" if self.repo_path else ""
             body = (
-                f"{event.kind}: {event.title}\n{_short(event.payload)}\n\n"
+                f"{_short(event.kind, event.title, event.payload)}\n\n"
                 f"approve: claude-orch approve {event.approval_id}{repo}\n"
                 f"deny:    claude-orch approve {event.approval_id} --deny{repo}"
             )

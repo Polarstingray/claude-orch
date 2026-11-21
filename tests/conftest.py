@@ -37,6 +37,12 @@ def _never_call_real_claude(monkeypatch):
     monkeypatch.setenv("CLAUDE_ORCH_CLAUDE_BIN", "/nonexistent/claude-for-tests")
 
 
+@pytest.fixture(autouse=True)
+def _isolated_global_config(tmp_path_factory, monkeypatch):
+    """Never read or write the real ~/.config/claude-orch/config.toml."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("xdg-config")))
+
+
 @pytest.fixture
 def fake_claude(tmp_path, monkeypatch):
     return FakeClaude(tmp_path, monkeypatch)

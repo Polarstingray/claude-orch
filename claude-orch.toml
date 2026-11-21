@@ -10,7 +10,7 @@ session_timeout_s = 3600      # kill a single session after this long
 approval_poll_interval_s = 2  # how often to check for `claude-orch approve` decisions
 
 [budget]
-run_ceiling_usd = 5.00        # REQUIRED: hard stop for the whole run
+run_ceiling_usd = 15.00        # REQUIRED: hard stop for the whole run
 # node_ceiling_usd = 1.00     # optional per-node ceiling
 
 # Per-change-type policy for replanning: "auto_apply" or "require_approval".

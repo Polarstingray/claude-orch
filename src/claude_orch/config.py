@@ -44,6 +44,11 @@ class NotificationConfig:
 
 
 @dataclass
+class PlanningConfig:
+    max_nodes: int = 8
+
+
+@dataclass
 class Config:
     repo_path: Path = field(default_factory=Path.cwd)
     claude_bin: str = "claude"
@@ -57,6 +62,7 @@ class Config:
     )
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     notifications: NotificationConfig = field(default_factory=NotificationConfig)
+    planning: PlanningConfig = field(default_factory=PlanningConfig)
 
     @property
     def state_dir(self) -> Path:
@@ -116,6 +122,16 @@ def from_dict(data: dict[str, Any], repo_path: Path | None = None) -> Config:
         node_ceiling_usd=float(b["node_ceiling_usd"]) if "node_ceiling_usd" in b else None,
     )
 
+    pl = data.get("planning", {})
+    cfg.planning = PlanningConfig()
+    if "max_nodes" in pl:
+        try:
+            cfg.planning.max_nodes = int(pl["max_nodes"])
+        except (TypeError, ValueError) as e:
+            raise ConfigError("planning.max_nodes must be an integer") from e
+        if cfg.planning.max_nodes < 1:
+            raise ConfigError("planning.max_nodes must be >= 1")
+
     n = data.get("notifications", {})
     cfg.notifications = NotificationConfig(
         desktop=bool(n.get("desktop", True)),
@@ -129,14 +145,61 @@ def from_dict(data: dict[str, Any], repo_path: Path | None = None) -> Config:
     return cfg
 
 
+GLOBAL_CONFIG_NAME = "config.toml"
+REPO_CONFIG_NAME = "claude-orch.toml"
+EXAMPLE_CONFIG_NAME = "claude-orch.example.toml"
+
+
+def global_config_path() -> Path:
+    """``$XDG_CONFIG_HOME/claude-orch/config.toml``, else ``~/.config/claude-orch/config.toml``."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "claude-orch" / GLOBAL_CONFIG_NAME
+
+
+def example_config_text() -> str:
+    """The example config shipped as package data."""
+    from importlib.resources import files
+
+    return files(__package__).joinpath(EXAMPLE_CONFIG_NAME).read_text(encoding="utf-8")
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Return ``base`` overridden key by key by ``override``; tables merge recursively."""
+    out = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    try:
+        with open(path, "rb") as fh:
+            return tomllib.load(fh)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"invalid TOML in {path}: {e}") from e
+
+
 def load(path: Path | str | None = None, repo_path: Path | None = None) -> Config:
-    """Load config from ``path``; if omitted, look for ``claude-orch.toml`` in the repo."""
+    """Load layered config.
+
+    The global config (:func:`global_config_path`) is the baseline. ``path``, or
+    if omitted ``claude-orch.toml`` (or ``.claude-orch/config.toml``) in the repo,
+    overrides it key by key. CLI flags are applied on top by the caller.
+    """
     repo = Path(repo_path or Path.cwd()).resolve()
-    candidates = [Path(path)] if path else [repo / "claude-orch.toml", repo / STATE_DIR_NAME / "config.toml"]
+    data: dict[str, Any] = {}
+    global_path = global_config_path()
+    if global_path.is_file():
+        data = _read_toml(global_path)
+    candidates = [Path(path)] if path else [repo / REPO_CONFIG_NAME, repo / STATE_DIR_NAME / "config.toml"]
     for candidate in candidates:
         if candidate.is_file():
-            with open(candidate, "rb") as fh:
-                return from_dict(tomllib.load(fh), repo_path=repo)
+            data = deep_merge(data, _read_toml(candidate))
+            break
         if path:
             raise ConfigError(f"config file not found: {candidate}")
-    return from_dict({}, repo_path=repo)
+    return from_dict(data, repo_path=repo)

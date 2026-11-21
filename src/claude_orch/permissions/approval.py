@@ -150,7 +150,7 @@ class ApprovalGate:
         while True:
             req = self.get(approval_id)
             if req.resolved:
-                return req
+                return self._announce(req)
             if cancel is not None and cancel.is_set():
                 raise ApprovalCancelled(approval_id)
             if timeout_s is not None and waited >= timeout_s:
@@ -158,12 +158,13 @@ class ApprovalGate:
             with self._cond:
                 self._cond.wait(poll_interval_s)
             waited += poll_interval_s
-            req = self.get(approval_id)
-            if req.resolved:
-                with self._cond:
-                    announced = approval_id in self._announced
-                if not announced:
-                    # resolved by another process: tell local observers
-                    self.bus.publish(ApprovalResolved(req.run_id, approval_id=approval_id,
-                                                      approved=req.approved))
-                return req
+
+    def _announce(self, req: ApprovalRequest) -> ApprovalRequest:
+        """Publish ApprovalResolved for a resolution not yet announced in this process
+        (i.e. made by another process, possibly before ``wait`` first looked)."""
+        with self._cond:
+            announced = req.approval_id in self._announced
+        if not announced:
+            self.bus.publish(ApprovalResolved(req.run_id, approval_id=req.approval_id,
+                                              approved=req.approved))
+        return req
