@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .context import build_referenced_files_section
 from .session import SessionContext, SessionRunner
 
 WORKER_INSTRUCTIONS = """\
@@ -34,6 +35,9 @@ class WorkerSessionRunner(SessionRunner):
         run_prompt = context.extra.get("run_prompt")
         if run_prompt:
             parts.append(f"## Overall goal of this run (for orientation only)\n{run_prompt}")
+        referenced = build_referenced_files_section(context.extra.get("referenced_files") or [])
+        if referenced:
+            parts.append("## Files referenced by the run prompt\n" + referenced)
         feedback = context.extra.get("previous_failures")
         if feedback:
             parts.append("## Previous attempts at this task failed\n" + feedback)

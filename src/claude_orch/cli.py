@@ -52,7 +52,18 @@ def _console_observer(cfg: cfgmod.Config) -> Callable[[Event], None]:
     return show
 
 
-def _drive(cfg: cfgmod.Config, args: argparse.Namespace, action: Callable[["Orchestrator"], object]) -> int:  # noqa: F821
+def _ask_yes_no(question: str) -> bool:
+    """``y/N`` console prompt; anything but y/yes (including EOF) means no."""
+    try:
+        answer = input(f"{question} [y/N] ")
+    except EOFError:
+        print()
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _drive(cfg: cfgmod.Config, args: argparse.Namespace, action: Callable[["Orchestrator"], object],  # noqa: F821
+           confirm: str | None = None, notes: list[str] | None = None) -> int:
     from .observability import NotificationService, backends_from_config
     from .orchestrator import Orchestrator
 
@@ -71,9 +82,12 @@ def _drive(cfg: cfgmod.Config, args: argparse.Namespace, action: Callable[["Orch
     else:
         from .observability.tui import OrchApp
 
-        app = OrchApp(orch, lambda: action(orch))
+        app = OrchApp(orch, lambda: action(orch), confirm=confirm, notes=notes)
         app.run()
         orch.stop()
+        if app.cancelled:
+            print("cancelled; no run was started.")
+            return 1
         t = app.thread
         if t is not None and t.is_alive():
             print("waiting for the current session to reach a safe point (Ctrl-C to abort)…", flush=True)
@@ -104,7 +118,25 @@ def cmd_run(args: argparse.Namespace) -> int:
     except cfgmod.ConfigError as e:
         print(f"error: {e} (set it in claude-orch.toml or pass --budget)", file=sys.stderr)
         return 2
-    return _drive(cfg, args, lambda o: o.start(args.prompt))
+    confirm: str | None = None
+    notes: list[str] = []
+    from .prompt_files import format_dirty_note, format_warning, scan_prompt
+
+    scan = scan_prompt(args.prompt, cfg.repo_path)
+    if scan.dirty:
+        note = format_dirty_note(scan)
+        print(note, file=sys.stderr)
+        notes.append(note)
+    if scan.warnings and not args.yes:
+        warning = format_warning(scan)
+        if args.no_tui:
+            print(warning, file=sys.stderr)
+            if not _ask_yes_no("Continue anyway?"):
+                print("cancelled; no run was started.", file=sys.stderr)
+                return 1
+        else:
+            confirm = warning + "\n\nContinue anyway?"
+    return _drive(cfg, args, lambda o: o.start(args.prompt), confirm=confirm, notes=notes)
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
@@ -255,6 +287,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("run", help="start a new run")
     sp.add_argument("prompt")
     sp.add_argument("--budget", type=float, help="run-level cost ceiling in USD (overrides config)")
+    sp.add_argument("-y", "--yes", action="store_true",
+                    help="don't ask for confirmation when the prompt references uncommitted, "
+                         "untracked or out-of-repo files")
     common(sp)
     drive(sp)
     sp.set_defaults(func=cmd_run)

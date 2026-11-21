@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .budget import BudgetTracker
@@ -38,6 +39,7 @@ from .persistence import ArtifactRecord, RunRecord, SqliteStateStore, StateStore
 from .planning import Attempt, Graph, GraphChange, GraphError, Node, change_from_log_entry
 from .planning.changes import AddNodeChange
 from .planning.planner import PlannerError, PlannerSession, ReplanTrigger
+from .prompt_files import referenced_repo_paths
 from .types import (
     ApprovalKind,
     ChangeDecision,
@@ -83,6 +85,7 @@ class Orchestrator:
         self.verifier = VerificationEngine()
         timeout = config.session_timeout_s
         self.planner = PlannerSession(self.cli, config.model, timeout)
+        self.planner.max_nodes = config.planning.max_nodes
         self.worker = WorkerSessionRunner(self.cli, config.model, timeout)
         self.resolver = ConflictResolverSessionRunner(self.cli, config.model, timeout)
         self.cancel = threading.Event()
@@ -223,6 +226,16 @@ class Orchestrator:
             ))
             if not ok:
                 return None
+
+    def _referenced_files(self, worktree: Path | None = None) -> list[str]:
+        """Repo files mentioned in the run prompt that exist in ``worktree``."""
+        if self.run is None:
+            return []
+        try:
+            return referenced_repo_paths(self.run.prompt, self.config.repo_path, worktree)
+        except Exception as e:  # noqa: BLE001 - best effort; never fail a node over this
+            self._log(f"could not detect files referenced by the prompt: {e}", "warning")
+            return []
 
     def _approve_plan(self) -> bool:
         """Batched plan-time escalation (and custom-check) approval."""
@@ -427,6 +440,7 @@ class Orchestrator:
                 artifacts_dir=self.artifacts.node_dir(node.id),
                 max_budget_usd=self.budget.remaining_for(node.id),
                 extra={"run_prompt": self.run.prompt if self.run else "",
+                       "referenced_files": self._referenced_files(workdir),
                        "previous_failures": self._previous_failures(node)},
                 on_output=self._output_cb(node.id),
             )

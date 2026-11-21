@@ -17,7 +17,8 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import DataTable, Footer, Header, RichLog, Static
+from textual.screen import ModalScreen
+from textual.widgets import Button, DataTable, Footer, Header, RichLog, Static
 
 from ..events import (
     ApprovalRequested,
@@ -49,6 +50,46 @@ STATUS_STYLE = {
 }
 
 
+class ConfirmScreen(ModalScreen[bool]):
+    """Yes/No dialog shown before a run starts (e.g. uncommitted-file warnings)."""
+
+    DEFAULT_CSS = """
+    ConfirmScreen { align: center middle; }
+    #confirm-box { width: 90; max-width: 95%; height: auto; max-height: 90%;
+                   border: double $warning; background: $surface; padding: 1 2; }
+    #confirm-message { height: auto; margin-bottom: 1; }
+    #confirm-buttons { height: auto; align-horizontal: right; }
+    #confirm-buttons Button { margin-left: 2; }
+    """
+    BINDINGS = [
+        Binding("y", "answer(True)", "Continue"),
+        Binding("n", "answer(False)", "Cancel"),
+        Binding("escape", "answer(False)", "Cancel", show=False),
+    ]
+
+    def __init__(self, message: str, title: str = "continue?") -> None:
+        super().__init__()
+        self.message = message
+        self.box_title = title
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm-box"):
+            yield Static(Text(self.message), id="confirm-message")
+            with Horizontal(id="confirm-buttons"):
+                yield Button("Cancel [n]", id="confirm-no", variant="default")
+                yield Button("Continue [y]", id="confirm-yes", variant="warning")
+
+    def on_mount(self) -> None:
+        self.query_one("#confirm-box").border_title = self.box_title
+        self.query_one("#confirm-no", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "confirm-yes")
+
+    def action_answer(self, value: bool) -> None:
+        self.dismiss(value)
+
+
 class OrchApp(App):
     CSS = """
     #top { height: 2fr; }
@@ -65,11 +106,17 @@ class OrchApp(App):
         Binding("q", "quit_run", "Pause & quit"),
     ]
 
-    def __init__(self, orch: "Orchestrator", runner: Callable[[], object], title: str = "claude-orch") -> None:
+    def __init__(
+        self, orch: "Orchestrator", runner: Callable[[], object], title: str = "claude-orch",
+        confirm: str | None = None, notes: list[str] | None = None,
+    ) -> None:
         super().__init__()
         self.orch = orch
         self.runner = runner
         self.title = title
+        self.confirm = confirm          # if set, ask before starting the run
+        self.notes = list(notes or [])  # shown in the log pane at start-up
+        self.cancelled = False          # the user declined ``confirm``
         self.pending: list[ApprovalRequested] = []
         self.current_node: str | None = None
         self.thread: threading.Thread | None = None
@@ -96,6 +143,23 @@ class OrchApp(App):
         self.query_one("#log").border_title = "log"
         self.query_one("#approval").border_title = "approval required — [a]pprove / [d]eny"
         self._ui_thread = threading.get_ident()
+        for note in self.notes:
+            self._log(note, "warning")
+        if self.confirm:
+            self.query_one("#status", Static).update("waiting for confirmation…")
+            self.push_screen(ConfirmScreen(self.confirm, "uncommitted / out-of-repo files"),
+                             self._on_confirm)
+            return
+        self._start_runner()
+
+    def _on_confirm(self, proceed: bool | None) -> None:
+        if proceed:
+            self._start_runner()
+        else:
+            self.cancelled = True
+            self.exit()
+
+    def _start_runner(self) -> None:
         self.orch.bus.subscribe(self._from_thread)
         self.thread = threading.Thread(target=self._run, name="orchestrator", daemon=True)
         self.thread.start()

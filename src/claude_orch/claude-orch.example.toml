@@ -15,6 +15,9 @@ approval_poll_interval_s = 2  # how often to check for `claude-orch approve` dec
 run_ceiling_usd = 5.00        # REQUIRED: hard stop for the whole run
 # node_ceiling_usd = 1.00     # optional per-node ceiling
 
+[planning]
+max_nodes = 8                 # upper bound on nodes in the initial plan (the planner aims for 1..max_nodes)
+
 # Per-change-type policy for replanning: "auto_apply" or "require_approval".
 # Regardless of this table, raising a node's permission tier and adding nodes
 # with custom check commands always require approval.

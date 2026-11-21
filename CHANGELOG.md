@@ -27,8 +27,25 @@ a self-contained task. Paths are relative to the repository root.
   `git worktree prune`. Branches are kept unless `--branches` is given, which
   deletes `orch/<run_id>` and `node/<run_id>/*` (`git/manager.py`,
   `clean_worktrees`).
+- **Uncommitted-file warnings:** before planning, `claude-orch run` detects
+  file paths mentioned in the prompt and classifies each with git as tracked,
+  modified-uncommitted, untracked, missing or outside the repository
+  (`prompt_files.py`, `scan_prompt`). If any is untracked, modified but
+  uncommitted, or outside the repository, it warns and asks whether to
+  continue: a confirmation dialog in the TUI (`observability/tui.py`,
+  `ConfirmScreen`), a `y/N` prompt in the console, and `--yes`/`-y` to skip
+  it. A general note is printed (and shown in the TUI log) when the working
+  tree is dirty.
+- **Design-document driven runs:**
+  - the planner's node limit is configurable as `[planning] max_nodes`
+    (default 8), replacing the hard-coded "prefer 1-8 nodes" in
+    `planning/planner.py`, `INITIAL_INSTRUCTIONS`;
+  - repository files referenced by the prompt (and present in the node's
+    worktree) are listed in every node's prompt under "Files referenced by the
+    run prompt" (`execution/context.py`, `build_referenced_files_section`), so
+    nodes know a source spec exists.
 - README: recommends `uv tool install --editable .`, documents config
-  layering, `init` and `clean`.
+  layering, `init`, `clean`, prompt-file warnings and `max_nodes`.
 
 ### Planned — next update
 
@@ -71,25 +88,6 @@ a self-contained task. Paths are relative to the repository root.
 - Show it in the TUI (a dedicated pane or modal) and print it after the TUI
   exits and in `--no-tui` mode. `claude-orch status <run_id>` should show the
   same overview for completed runs.
-
-#### Uncommitted-file warnings
-- Runs work in worktrees checked out from `HEAD`, so uncommitted, untracked and
-  out-of-repo files are invisible to the planner and to every node. Before
-  planning, detect file paths mentioned in the prompt. Warn if any of them is
-  untracked, modified but uncommitted, or outside the repository, and ask
-  whether to continue: a confirmation in the TUI, a `y/N` prompt in the
-  console, and a `--yes` flag to skip it. Also print a general note if the
-  working tree is dirty.
-
-#### Design-document driven runs
-These came out of testing claude-orch on a program described by a design
-document.
-- Make the planner's node limit configurable, e.g. `[planning] max_nodes`. It
-  is currently hard-coded in the prompt as "prefer 1-8 nodes"
-  (`planning/planner.py`, `INITIAL_INSTRUCTIONS`).
-- When the prompt references files in the repository, include those paths in
-  every node's context. Nodes see only their own task and their dependencies'
-  summaries, so a node otherwise has no way to know the source spec exists.
 
 ### Planned — later
 

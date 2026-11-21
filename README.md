@@ -28,6 +28,7 @@ cd /path/to/repo
 claude-orch init                             # writes ./claude-orch.toml; set budget.run_ceiling_usd
 claude-orch run "add input validation to the signup form, with tests"
 claude-orch run "..." --budget 3 --no-tui    # plain console output instead of the TUI
+claude-orch run "implement docs/spec.md" -y  # skip the uncommitted-file confirmation
 claude-orch status [RUN_ID] [--json]
 claude-orch approve APPROVAL_ID [--deny]     # from any terminal or a notification
 claude-orch resume RUN_ID                    # after a crash, quit, or halt
@@ -41,6 +42,14 @@ is the baseline. The repo-local `claude-orch.toml` (or `--config FILE`)
 overrides it key by key, and tables are merged. CLI flags such as `--budget`
 override both. `claude-orch init` refuses to overwrite an existing file unless
 you pass `--force`.
+
+Runs work in worktrees checked out from `HEAD`. Before planning, `run` looks
+for file paths in the prompt. If any of them is untracked, modified but not
+committed, or outside the repository, it warns and asks whether to continue
+(a dialog in the TUI, `y/N` in the console; `--yes` skips the question). It
+also prints a note when the working tree is dirty. Repository files the prompt
+mentions, such as a design document, are listed in every node's context. The
+planner aims for at most `[planning] max_nodes` nodes (default 8).
 
 TUI keys: `a` approve, `d` deny, `q` pause and quit. You can resume a paused
 run later.

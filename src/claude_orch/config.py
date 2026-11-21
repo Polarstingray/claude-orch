@@ -44,6 +44,11 @@ class NotificationConfig:
 
 
 @dataclass
+class PlanningConfig:
+    max_nodes: int = 8
+
+
+@dataclass
 class Config:
     repo_path: Path = field(default_factory=Path.cwd)
     claude_bin: str = "claude"
@@ -57,6 +62,7 @@ class Config:
     )
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     notifications: NotificationConfig = field(default_factory=NotificationConfig)
+    planning: PlanningConfig = field(default_factory=PlanningConfig)
 
     @property
     def state_dir(self) -> Path:
@@ -115,6 +121,16 @@ def from_dict(data: dict[str, Any], repo_path: Path | None = None) -> Config:
         run_ceiling_usd=float(b["run_ceiling_usd"]) if "run_ceiling_usd" in b else None,
         node_ceiling_usd=float(b["node_ceiling_usd"]) if "node_ceiling_usd" in b else None,
     )
+
+    pl = data.get("planning", {})
+    cfg.planning = PlanningConfig()
+    if "max_nodes" in pl:
+        try:
+            cfg.planning.max_nodes = int(pl["max_nodes"])
+        except (TypeError, ValueError) as e:
+            raise ConfigError("planning.max_nodes must be an integer") from e
+        if cfg.planning.max_nodes < 1:
+            raise ConfigError("planning.max_nodes must be >= 1")
 
     n = data.get("notifications", {})
     cfg.notifications = NotificationConfig(
