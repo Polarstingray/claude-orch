@@ -1,0 +1,160 @@
+# Changelog
+
+All notable changes to claude-orch are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+These items are planned and have not been implemented yet. Each one is meant to
+work as a self-contained task. Paths are relative to the repository root.
+
+### Planned — next update
+
+#### Readable plans and approvals
+- Show plans and approval requests as readable text, not raw JSON. This applies
+  to both the TUI approval panel (`observability/tui.py`, `_show_approval`) and
+  the `--no-tui` console observer (`cli.py`, `_console_observer`). For a plan,
+  list each node with its id, role, task, dependencies and requested tier. For
+  an escalation, show which nodes ask for which tier. For a replan, show each
+  proposed change in one line. Keep the raw payload available, e.g. behind a
+  key in the TUI or in `claude-orch status --json`.
+- Notification bodies (`observability/notify.py`) should use the same readable
+  summary.
+
+#### Activity indicator
+- Show a spinner or animated "working…" indicator while a session is running
+  and nothing has been printed yet. Planning, node execution, verification,
+  merging and conflict resolution should each be labelled. Do this both in the
+  TUI status bar and in the `--no-tui` console output (only when stdout is a
+  TTY).
+
+#### Interactive prompt in the TUI
+- `claude-orch` with no prompt, or a new `claude-orch tui` command, opens the
+  TUI with a text input for the task, like interactive Claude Code. The run
+  starts when the prompt is submitted.
+- Always show the run's initial prompt in the TUI, e.g. in a header pane. This
+  applies to resumed runs too.
+- Let the user send follow-up messages while a run is going or paused. The
+  first version may treat a message as a replan trigger with the user's text
+  as context (`Orchestrator.request_replan`). Each message goes through the
+  normal approval policy.
+
+#### Clear completion summary
+- When a run completes, show a clear success message and an overview. The
+  overview should include the nodes that ran and a one-line summary of each,
+  total cost and tokens, attempts and retries, the integration branch name, a
+  `git diff --stat` of the integration branch against the run's base commit,
+  and the exact commands to inspect or merge the work, e.g.
+  `git log main..orch/<run_id>` and `git merge orch/<run_id>`.
+- Show it in the TUI (a dedicated pane or modal) and print it after the TUI
+  exits and in `--no-tui` mode. `claude-orch status <run_id>` should show the
+  same overview for completed runs.
+
+#### Easier configuration
+- Global config at `~/.config/claude-orch/config.toml`, or
+  `$XDG_CONFIG_HOME/claude-orch/config.toml`, used as the baseline. A
+  repo-local `claude-orch.toml` overrides it key by key, and CLI flags such as
+  `--budget` override both (`config.py`, `load`).
+- `claude-orch init` writes the example config (`claude-orch.example.toml`,
+  shipped as package data) to `./claude-orch.toml`. It refuses to overwrite an
+  existing file unless `--force` is given. `claude-orch init --global` writes
+  the global file instead.
+
+#### Uncommitted-file warnings
+- Runs work in worktrees checked out from `HEAD`, so uncommitted, untracked and
+  out-of-repo files are invisible to the planner and to every node. Before
+  planning, detect file paths mentioned in the prompt. Warn if any of them is
+  untracked, modified but uncommitted, or outside the repository, and ask
+  whether to continue: a confirmation in the TUI, a `y/N` prompt in the
+  console, and a `--yes` flag to skip it. Also print a general note if the
+  working tree is dirty.
+
+#### Design-document driven runs
+These came out of testing claude-orch on a program described by a design
+document.
+- Make the planner's node limit configurable, e.g. `[planning] max_nodes`. It
+  is currently hard-coded in the prompt as "prefer 1-8 nodes"
+  (`planning/planner.py`, `INITIAL_INSTRUCTIONS`).
+- When the prompt references files in the repository, include those paths in
+  every node's context. Nodes see only their own task and their dependencies'
+  summaries, so a node otherwise has no way to know the source spec exists.
+
+#### Housekeeping
+- `claude-orch clean [RUN_ID]` removes leftover worktrees under
+  `.claude-orch/worktrees/` and prunes git's worktree list. This is for runs
+  that ended before the 0.1.0 worktree fix or were killed hard. Branches are
+  kept unless `--branches` is given.
+- README: recommend `uv tool install --editable .` so an installed
+  `claude-orch` doesn't go stale when the source changes.
+
+### Planned — later
+
+#### GitHub and CI integration (opt-in)
+- When a run finishes, optionally push the integration branch, opening a PR if
+  configured, and wait for CI. If CI fails, start a triage-and-fix loop: fetch
+  the failing job logs, run a fix node, push, and wait again. The loop stops
+  after a configured number of attempts or when the budget is reached. This is
+  off by default because not every repo has CI, and it needs explicit approval
+  before the first push.
+- Creating CI tests should be something the planner naturally proposes when the
+  repo has no CI and the feature is enabled.
+
+## [0.1.0] - 2026-11-20
+
+The first version, implementing `docs/claude-orch-design.tex`.
+
+### Added
+- **Core:** shared enums and ids, a synchronous `EventBus` with event
+  dataclasses, and TOML configuration. A run budget is required, and
+  `CLAUDE_ORCH_CLAUDE_BIN` overrides the `claude` binary.
+- **Persistence:** a `StateStore` interface with a SQLite implementation (WAL
+  mode, one transaction per write) covering runs, nodes, attempts, the change
+  log, approvals, costs and artifacts.
+- **Graph model:**
+  - nodes with a state-transition table;
+  - a DAG with cycle rejection and topological ordering;
+  - five `GraphChange` commands with apply and revert, and a change log with
+    rollback.
+- **Sessions:**
+  - a Template Method `SessionRunner` around headless `claude -p` with
+    stream-json output and permission tiers mapped to `--tools` and
+    `--allowedTools`;
+  - worker, planner and conflict-resolver runners;
+  - artifact-based context passing between dependent nodes.
+- **Verification:** artifact-exists, non-empty-diff, no-uncaught-errors and
+  custom command checks. If a node's self-report disagrees with the checks, the
+  run flags a mismatch.
+- **Permissions and approval:**
+  - every node starts read-only;
+  - tier escalations are approved in one batch at plan time;
+  - approval policies are set per change type;
+  - approvals are idempotent, can be resolved from another process, and
+    decisions made while the orchestrator is down are re-applied on resume.
+- **Git:**
+  - an integration branch `orch/<run_id>` and a worktree per node;
+  - merges into the integration branch, with conflicts going to a resolver
+    session first and to the user only if that fails;
+  - `.claude-orch/` is added to `.git/info/exclude`.
+- **Budget:** run and per-node USD ceilings. Reaching either one halts the run
+  until the user approves an extension.
+- **Orchestrator:**
+  - run loop with retries and feedback;
+  - replanning when a node needs input or runs out of retries;
+  - halt and escalate with the full attempt history;
+  - resume that never re-runs a node that already succeeded.
+- **Observability:** desktop (`notify-send`/macOS) and ntfy-style webhook
+  notifications, and a Textual TUI with graph, session output, log and approval
+  panes.
+- **CLI:** `run`, `resume`, `status` and `approve`, plus
+  `claude-orch.example.toml`.
+
+### Fixed
+- The integration worktree is now released whenever a run stops (completed,
+  paused, halted or crashed). Before this fix, `orch/<run_id>` stayed checked
+  out under `.claude-orch/worktrees/` after completion, so
+  `git checkout orch/<run_id>` failed with "already used by worktree".
+  Resuming a completed run now cleans up a stale worktree.
+
+[Unreleased]: https://github.com/Polarstingray/claude-orch/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Polarstingray/claude-orch/releases/tag/v0.1.0
