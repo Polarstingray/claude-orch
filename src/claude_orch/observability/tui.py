@@ -28,17 +28,21 @@ from ..events import (
     NodeFailed,
     NodeStarted,
     NodeSucceeded,
+    PhaseEnded,
+    PhaseStarted,
     RunCompleted,
     RunHalted,
     RunStatusChanged,
     SessionOutput,
     VerificationMismatch,
 )
+from .activity import ActivityTracker
 from .format import format_payload, kind_label, raw_payload_json
 
 if TYPE_CHECKING:
     from ..orchestrator import Orchestrator
 
+ACTIVITY_INTERVAL_S = 0.1  # spinner frame interval in the status bar
 APPROVAL_TITLE = "approval required — [a]pprove / [d]eny / [r]aw JSON"
 APPROVAL_TITLE_RAW = "approval required (raw payload) — [a]pprove / [d]eny / [r]eadable"
 
@@ -138,6 +142,9 @@ class OrchApp(App):
         self.pending: list[ApprovalRequested] = []
         self.show_raw = False           # approval panel shows the raw JSON payload
         self.current_node: str | None = None
+        self.activity = ActivityTracker()  # "working…" indicator state
+        self._activity_tick = 0
+        self._activity_shown = False
         self.thread: threading.Thread | None = None
         self.error: BaseException | None = None
 
@@ -183,6 +190,7 @@ class OrchApp(App):
         self.thread = threading.Thread(target=self._run, name="orchestrator", daemon=True)
         self.thread.start()
         self.set_interval(1.0, self._refresh_status)
+        self.set_interval(ACTIVITY_INTERVAL_S, self._tick_activity)
 
     def _run(self) -> None:
         try:
@@ -207,6 +215,10 @@ class OrchApp(App):
 
     # --- event handling -----------------------------------------------
     def _on_event(self, event: Event) -> None:
+        self.activity.on_event(event)
+        if isinstance(event, (PhaseStarted, PhaseEnded)):
+            self._refresh_status()
+            return
         if isinstance(event, SessionOutput):
             out = self.query_one("#output", RichLog)
             if event.node_id != self.current_node:
@@ -263,6 +275,16 @@ class OrchApp(App):
                 str(len(n.attempts)), ",".join(n.dependencies),
             )
 
+    def activity_text(self) -> str:
+        """Current spinner frame + phase label (``""`` when nothing should animate)."""
+        return self.activity.render(self._activity_tick)
+
+    def _tick_activity(self) -> None:
+        """Timer callback: advance the spinner; redraw only while it is (or was) visible."""
+        self._activity_tick += 1
+        if self.activity.active or self._activity_shown:
+            self._refresh_status()
+
     def _refresh_status(self) -> None:
         o = self.orch
         if o.run is None:
@@ -271,7 +293,10 @@ class OrchApp(App):
         ceiling = o.budget.run_ceiling_usd if o.budget else None
         budget = f"${cost:.3f}" + (f" / ${ceiling:.2f}" if ceiling else "")
         done = sum(1 for n in list(o.graph.nodes.values()) if n.status.value == "success")
+        activity = self.activity_text()
+        self._activity_shown = bool(activity)
         self.query_one("#status", Static).update(
+            (f"{activity}  •  " if activity else "") +
             f"run {o.run.run_id}  •  {o.run.status}  •  {done}/{len(o.graph)} nodes  •  "
             f"{budget}  •  branch {o.run.integration_branch or '-'}"
             + (f"  •  {len(self.pending)} pending approval(s)" if self.pending else "")

@@ -122,3 +122,19 @@ def test_release_frees_integration_branch(git_repo, gm):
     git(git_repo, "checkout", "-q", "main")
     gm.setup()  # resume path re-creates it
     assert (gm.integration_dir / ".git").exists()
+
+
+def test_merge_and_conflict_resolution_publish_phases(git_repo, fake_claude):
+    from claude_orch.events import PhaseEnded, PhaseStarted
+
+    bus, seen = EventBus(), []
+    bus.subscribe(lambda e: seen.append((type(e).__name__, e.phase, e.node_id)), PhaseStarted)
+    bus.subscribe(lambda e: seen.append((type(e).__name__, e.phase, e.node_id)), PhaseEnded)
+    m = GitManager(git_repo, "r1", bus=bus)
+    m.setup()
+    n, res = _conflict(m)
+    assert seen == [("PhaseStarted", "merging", "b"), ("PhaseEnded", "merging", "b")]
+    fake_claude.set([{"match": "conflict", "payload": OK, "writes": {"README.md": "merged\n"}}])
+    seen.clear()
+    assert m.spawn_conflict_resolution(n, res, ConflictResolverSessionRunner(ClaudeCli(fake_claude.bin))).ok
+    assert seen == [("PhaseStarted", "conflict_resolution", "b"), ("PhaseEnded", "conflict_resolution", "b")]

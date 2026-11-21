@@ -61,15 +61,26 @@ a self-contained task. Paths are relative to the repository root.
     (for every run in the list view too).
   - notification bodies (`observability/notify.py`) use the same readable
     summary, truncated at a line boundary to about 600 characters.
+- **Activity indicator:** while a phase is running and its session has printed
+  nothing yet, a spinner shows what is happening: "planning", "running node
+  `<id>`", "verifying `<id>`", "merging `<id>`" or "resolving merge conflict
+  for `<id>`". It is hidden when output arrives, when the phase ends, and while
+  an approval is pending.
+  - new `PhaseStarted` / `PhaseEnded` events and a `phase(bus, run_id, name,
+    node_id)` context manager (`events.py`). They are published by the
+    orchestrator (planning, replanning and node execution), the
+    `VerificationEngine` (verification), and `GitManager` (merging, and
+    conflict resolution around the resolver session). Both components take an
+    optional `bus`.
+  - `observability/activity.py`: `ActivityTracker`, a pure state machine fed
+    with bus events, and `ConsoleSpinner`.
+  - TUI: the status bar is animated by a Textual timer (`OrchApp.activity_text`).
+  - `--no-tui`: the spinner draws only when `sys.stdout.isatty()`, from a
+    background thread with carriage-return redraws. Every console line is
+    printed under the spinner's lock after its line has been erased, so log
+    lines are never corrupted.
 
 ### Planned — next update
-
-#### Activity indicator
-- Show a spinner or animated "working…" indicator while a session is running
-  and nothing has been printed yet. Planning, node execution, verification,
-  merging and conflict resolution should each be labelled. Do this both in the
-  TUI status bar and in the `--no-tui` console output (only when stdout is a
-  TTY).
 
 #### Interactive prompt in the TUI
 - `claude-orch` with no prompt, or a new `claude-orch tui` command, opens the

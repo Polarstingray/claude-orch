@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from ..events import PHASE_VERIFICATION, EventBus, phase
 from ..execution.session import SessionResult
 from ..planning.node import Node
 from .checks import CheckOutcome, VerificationCheck, VerifyEnv, checks_for
@@ -43,11 +44,20 @@ class VerificationEngine:
     """
 
     def __init__(
-        self, check_factory: Callable[[Node], list[VerificationCheck]] = checks_for
+        self, check_factory: Callable[[Node], list[VerificationCheck]] = checks_for,
+        bus: EventBus | None = None,
     ) -> None:
         self.check_factory = check_factory
+        self.bus = bus  # if set, verify(run_id=...) publishes a "verification" phase
 
-    def verify(self, node: Node, result: SessionResult, env: VerifyEnv) -> VerificationResult:
+    def verify(
+        self, node: Node, result: SessionResult, env: VerifyEnv, run_id: str | None = None,
+    ) -> VerificationResult:
+        bus = self.bus if run_id else None
+        with phase(bus, run_id or "", PHASE_VERIFICATION, node.id):
+            return self._verify(node, result, env)
+
+    def _verify(self, node: Node, result: SessionResult, env: VerifyEnv) -> VerificationResult:
         if result.infrastructure_failure:
             return VerificationResult(
                 passed=False, mismatch=False, self_status=result.status,

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
+from ..events import PHASE_CONFLICT_RESOLUTION, PHASE_MERGING, EventBus, phase
 from ..execution.session import SessionContext, SessionResult
 from ..types import ApprovalKind, PermissionTier
 
@@ -48,7 +49,10 @@ class MergeResult:
 
 
 class GitManager:
-    def __init__(self, repo_path: Path, run_id: str, state_dir: Path | None = None) -> None:
+    def __init__(
+        self, repo_path: Path, run_id: str, state_dir: Path | None = None, bus: EventBus | None = None,
+    ) -> None:
+        self.bus = bus  # if set, merges and conflict resolution publish phase events
         self.repo = Path(repo_path).resolve()
         self.run_id = run_id
         self.state_dir = Path(state_dir) if state_dir else self.repo / STATE_DIR_NAME
@@ -157,6 +161,10 @@ class GitManager:
         return [l for l in out.splitlines() if l.strip()]
 
     def merge_to_integration(self, node: "Node") -> MergeResult:
+        with phase(self.bus, self.run_id, PHASE_MERGING, node.id):
+            return self._merge_to_integration(node)
+
+    def _merge_to_integration(self, node: "Node") -> MergeResult:
         branch = self.branch_for(node.id)
         ahead = self._git("rev-list", "--count", f"{self.integration_branch}..{branch}").stdout.strip()
         if ahead == "0":
@@ -207,7 +215,8 @@ class GitManager:
                 "integration_branch": self.integration_branch,
             },
         )
-        result = resolver.run(ctx)
+        with phase(self.bus, self.run_id, PHASE_CONFLICT_RESOLUTION, node.id):
+            result = resolver.run(ctx)
         leftover = self._has_markers(merge.conflicted_files)
         if result.succeeded and not leftover:
             self._git("add", "-A", cwd=self.integration_dir)

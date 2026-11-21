@@ -18,6 +18,8 @@ from typing import Any
 from .budget import BudgetTracker
 from .config import Config
 from .events import (
+    PHASE_NODE,
+    PHASE_PLANNING,
     EventBus,
     GraphUpdated,
     LogLine,
@@ -29,6 +31,7 @@ from .events import (
     RunStatusChanged,
     SessionOutput,
     VerificationMismatch,
+    phase,
 )
 from .execution import ArtifactManager, ClaudeCli, SessionContext, WorkerSessionRunner
 from .execution.context import build_dependency_summary
@@ -82,7 +85,7 @@ class Orchestrator:
         self.cli = cli or ClaudeCli(config.claude_bin)
         self.gate = ApprovalGate(self.store, self.bus, config.approval_policy)
         self.permissions = PermissionManager(self.gate)
-        self.verifier = VerificationEngine()
+        self.verifier = VerificationEngine(bus=self.bus)
         timeout = config.session_timeout_s
         self.planner = PlannerSession(self.cli, config.model, timeout)
         self.planner.max_nodes = config.planning.max_nodes
@@ -143,7 +146,7 @@ class Orchestrator:
 
     def _init_subsystems(self, run: RunRecord) -> None:
         self.run = run
-        self.git = GitManager(self.config.repo_path, run.run_id, self.config.state_dir)
+        self.git = GitManager(self.config.repo_path, run.run_id, self.config.state_dir, bus=self.bus)
         self.artifacts = ArtifactManager(self.config.state_dir, run.run_id)
 
     # ------------------------------------------------------------------
@@ -209,7 +212,8 @@ class Orchestrator:
                 )
                 self.planner.last_result = None
                 try:
-                    nodes = self.planner.propose_initial_graph(ctx)
+                    with phase(self.bus, self.run.run_id, PHASE_PLANNING):
+                        nodes = self.planner.propose_initial_graph(ctx)
                     self._record_cost(None, self.planner.last_result)
                     return nodes
                 except PlannerError as e:
@@ -451,7 +455,8 @@ class Orchestrator:
                        "previous_failures": self._previous_failures(node)},
                 on_output=self._output_cb(node.id),
             )
-            result = self.worker.run(ctx)
+            with phase(self.bus, self.run_id, PHASE_NODE, node.id):
+                result = self.worker.run(ctx)
         except GitError as e:
             workdir = None
             result = SessionResult("infrastructure_failure", error=f"git: {e}")
@@ -467,7 +472,7 @@ class Orchestrator:
         vr = self.verifier.verify(node, result, VerifyEnv(
             workdir=workdir or self.git.integration_dir, base_ref=base,
             artifacts_dir=self.artifacts.node_dir(node.id),
-        ))
+        ), run_id=self.run_id)
         if vr.mismatch:
             self.bus.publish(VerificationMismatch(self.run_id, node_id=node.id, detail=vr.detail))
             self._log(f"node {node.id}: {vr.detail}", "warning")
@@ -631,7 +636,8 @@ class Orchestrator:
         )
         self.planner.last_result = None
         try:
-            changes = self.planner.propose_changes(ctx, trigger, self.graph)
+            with phase(self.bus, self.run_id, PHASE_PLANNING):
+                changes = self.planner.propose_changes(ctx, trigger, self.graph)
             self._record_cost(None, self.planner.last_result)
         except PlannerError as e:
             self._record_cost(None, self.planner.last_result)

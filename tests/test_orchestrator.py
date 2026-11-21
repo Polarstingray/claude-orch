@@ -270,3 +270,21 @@ def test_resume_completed_run_cleans_stale_worktree(make, fake_claude, git_repo)
     assert o2.status is RunStatus.COMPLETED
     assert len(_worktrees(git_repo)) == 1 and not stale.exists()
     assert worker_calls(fake_claude, "a").__len__() == 1
+
+
+def test_phase_events_emitted_for_planning_node_verification_merging(make, fake_claude):
+    from claude_orch.events import PhaseEnded, PhaseStarted
+
+    fake_claude.set([plan(node("a")), work("a")])
+    o = make()
+    phases = []
+    o.bus.subscribe(lambda e: phases.append((type(e).__name__, e.phase, e.node_id)), PhaseStarted)
+    o.bus.subscribe(lambda e: phases.append((type(e).__name__, e.phase, e.node_id)), PhaseEnded)
+    o.start("make a")
+    assert o.status is RunStatus.COMPLETED
+    assert phases == [
+        ("PhaseStarted", "planning", None), ("PhaseEnded", "planning", None),
+        ("PhaseStarted", "node", "a"), ("PhaseEnded", "node", "a"),
+        ("PhaseStarted", "verification", "a"), ("PhaseEnded", "verification", "a"),
+        ("PhaseStarted", "merging", "a"), ("PhaseEnded", "merging", "a"),
+    ]

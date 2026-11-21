@@ -66,3 +66,16 @@ def test_infrastructure_failure_short_circuits(git_repo, tmp_path):
     res = SessionResult("infrastructure_failure", error="exit 1")
     vr = VerificationEngine().verify(node(), res, env_for(git_repo, tmp_path))
     assert not vr.passed and not vr.mismatch and len(vr.outcomes) == 1
+
+
+def test_verification_publishes_phase_only_with_bus_and_run_id(git_repo, tmp_path):
+    from claude_orch.events import EventBus, PhaseEnded, PhaseStarted
+
+    bus, seen = EventBus(), []
+    bus.subscribe(seen.append)
+    engine = VerificationEngine(bus=bus)
+    engine.verify(node(), SessionResult("failure", "meh"), env_for(git_repo, tmp_path))
+    assert seen == []  # no run_id: nothing to label the phase with
+    engine.verify(node(), SessionResult("failure", "meh"), env_for(git_repo, tmp_path), run_id="r1")
+    assert [type(e) for e in seen] == [PhaseStarted, PhaseEnded]
+    assert seen[0].phase == "verification" and seen[0].node_id == "n1" and seen[0].run_id == "r1"

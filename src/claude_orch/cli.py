@@ -13,6 +13,7 @@ from typing import Callable
 from . import __version__
 from . import config as cfgmod
 from .events import ApprovalRequested, Event, LogLine, RunHalted, SessionOutput
+from .observability.activity import ConsoleSpinner
 from .observability.format import format_payload, kind_label
 from .persistence import RunNotFound, SqliteStateStore
 
@@ -34,8 +35,22 @@ def _load_config(args: argparse.Namespace) -> cfgmod.Config:
     return cfg
 
 
-def _console_observer(cfg: cfgmod.Config) -> Callable[[Event], None]:
+_PRINTED = (LogLine, SessionOutput, ApprovalRequested, RunHalted)  # events the console prints
+
+
+def _console_observer(cfg: cfgmod.Config, spinner: ConsoleSpinner | None = None) -> Callable[[Event], None]:
+    """Print run events; with a ``spinner`` every print first erases its line."""
+
     def show(event: Event) -> None:
+        if spinner is None:
+            _print(event)
+            return
+        if isinstance(event, _PRINTED):
+            with spinner.printing():  # erase the spinner line, print, redraw on next tick
+                _print(event)
+        spinner.on_event(event)
+
+    def _print(event: Event) -> None:
         if isinstance(event, LogLine):
             print(f"[{event.level}] {event.message}", flush=True)
         elif isinstance(event, SessionOutput):
@@ -75,9 +90,11 @@ def _drive(cfg: cfgmod.Config, args: argparse.Namespace, action: Callable[["Orch
     NotificationService(backends_from_config(cfg.notifications), orch.bus, cfg.repo_path)
 
     if args.no_tui:
-        orch.bus.subscribe(_console_observer(cfg))
+        spinner = ConsoleSpinner(sys.stdout)  # draws only when stdout is a TTY
+        orch.bus.subscribe(_console_observer(cfg, spinner))
         try:
-            action(orch)
+            with spinner:
+                action(orch)
         except KeyboardInterrupt:
             orch.stop()
             print("\ninterrupted; resume with: claude-orch resume", orch.run.run_id if orch.run else "")

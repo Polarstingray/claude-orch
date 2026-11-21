@@ -60,6 +60,12 @@ with its id, role, task, dependencies and tier; an escalation lists which nodes
 ask for which tier; a replan lists each proposed change on one line. Use
 `claude-orch status [RUN_ID] --json` for the raw payloads.
 
+While a session is working and has not printed anything yet, a spinner shows
+the current phase: planning, running node `<id>`, verifying, merging or
+resolving a merge conflict. It appears in the TUI status bar and, with
+`--no-tui`, on the console when stdout is a terminal. Nothing is drawn when
+the output is piped or redirected.
+
 ## How it works
 
 - **Planning.** A read-only planner session proposes nodes (role, task,
