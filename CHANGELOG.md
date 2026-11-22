@@ -6,12 +6,29 @@ All notable changes to claude-orch are recorded here. The format follows
 
 ## [Unreleased]
 
-The changes under "Added" and "Changed" are implemented but not yet released.
 The items under "Planned — later" have not been implemented yet. Each planned
 item is meant to work as a self-contained task. Paths are relative to the
 repository root (source paths are relative to `src/claude_orch/`).
 
+### Planned — later
+
+#### GitHub and CI integration (opt-in)
+- When a run finishes, optionally push the integration branch, opening a PR if
+  configured, and wait for CI. If CI fails, start a triage-and-fix loop: fetch
+  the failing job logs, run a fix node, push, and wait again. The loop stops
+  after a configured number of attempts or when the budget is reached. This is
+  off by default because not every repo has CI, and it needs explicit approval
+  before the first push.
+- Creating CI tests should be something the planner naturally proposes when the
+  repo has no CI and the feature is enabled.
+
+## [0.2.0] - 2026-11-22
+
 ### Added
+- **GitHub Actions:** `ci.yml` runs the test suite on Python 3.11–3.13 and
+  builds the package on every push to `main` and every pull request.
+  `release.yml` publishes a GitHub release (wheel, sdist and the matching
+  changelog section) when a `v*` tag is pushed.
 - **Layered configuration:** a global config at
   `$XDG_CONFIG_HOME/claude-orch/config.toml` (default
   `~/.config/claude-orch/config.toml`) is the baseline. The repo-local
@@ -143,18 +160,6 @@ repository root (source paths are relative to `src/claude_orch/`).
   the run waited forever (`orchestrator.py`, `_resume_loaded`;
   `permissions/approval.py`, `ApprovalGate.announce_pending`).
 
-### Planned — later
-
-#### GitHub and CI integration (opt-in)
-- When a run finishes, optionally push the integration branch, opening a PR if
-  configured, and wait for CI. If CI fails, start a triage-and-fix loop: fetch
-  the failing job logs, run a fix node, push, and wait again. The loop stops
-  after a configured number of attempts or when the budget is reached. This is
-  off by default because not every repo has CI, and it needs explicit approval
-  before the first push.
-- Creating CI tests should be something the planner naturally proposes when the
-  repo has no CI and the feature is enabled.
-
 ## [0.1.0] - 2026-11-20
 
 The first version, implementing `docs/claude-orch-design.tex`.
@@ -211,5 +216,5 @@ The first version, implementing `docs/claude-orch-design.tex`.
   `git checkout orch/<run_id>` failed with "already used by worktree".
   Resuming a completed run now cleans up a stale worktree.
 
-[Unreleased]: https://github.com/Polarstingray/claude-orch/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/Polarstingray/claude-orch/releases/tag/v0.1.0
+[Unreleased]: https://github.com/Polarstingray/claude-orch/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Polarstingray/claude-orch/releases/tag/v0.2.0
