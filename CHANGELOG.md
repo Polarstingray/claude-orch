@@ -136,6 +136,13 @@ repository root (source paths are relative to `src/claude_orch/`).
   approvals, the activity indicator, the completion summary and the
   interactive TUI.
 
+### Fixed
+- **Resuming a run paused at an approval:** an approval still pending when the
+  run paused is announced again on `claude-orch resume`. Before, the TUI never
+  showed it, `a`/`d` did nothing, `--no-tui` printed no approve command, and
+  the run waited forever (`orchestrator.py`, `_resume_loaded`;
+  `permissions/approval.py`, `ApprovalGate.announce_pending`).
+
 ### Planned — later
 
 #### GitHub and CI integration (opt-in)

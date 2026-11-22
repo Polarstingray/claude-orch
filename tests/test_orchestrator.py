@@ -226,6 +226,38 @@ def test_resume_applies_out_of_band_decision(make, fake_claude):
     assert o2.graph.get("a").permission_tier is PermissionTier.WRITE
 
 
+def test_resume_announces_pending_approval(make, fake_claude):
+    """A request still pending at pause time must be re-published on resume,
+    or the TUI (which only learns of approvals via ApprovalRequested) shows
+    nothing to approve and the run waits forever."""
+    import threading
+    import time
+    fake_claude.set([plan(node("a")), work("a")])
+    o = make(decide=lambda r: None)
+    t = threading.Thread(target=o.start, args=("x",))
+    t.start()
+    for _ in range(100):
+        if o.requests:
+            break
+        time.sleep(0.05)
+    o.stop()
+    t.join(10)
+    assert o.status is RunStatus.PAUSED
+    pending_id = o.requests[0].approval_id
+
+    o2 = make(decide=lambda r: True)  # answers whatever it is shown, like a TUI keypress
+    t2 = threading.Thread(target=o2.resume, args=(o.run_id,), daemon=True)
+    t2.start()
+    t2.join(10)
+    hung = t2.is_alive()
+    if hung:
+        o2.stop()
+        t2.join(10)
+    assert not hung, "resume never announced the pending approval"
+    assert [r.approval_id for r in o2.requests] == [pending_id]
+    assert o2.status is RunStatus.COMPLETED
+
+
 def test_run_requires_budget(git_repo, fake_claude):
     c = cfgmod.from_dict({}, repo_path=git_repo)
     with pytest.raises(cfgmod.ConfigError):
