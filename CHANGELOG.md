@@ -22,6 +22,13 @@ repository root (source paths are relative to `src/claude_orch/`).
 - Creating CI tests should be something the planner naturally proposes when the
   repo has no CI and the feature is enabled.
 
+#### Allow copying from the TUI (Patch)
+- unable to copy from the TUI
+
+#### TUI resizing
+- The TUI can be difficult to see on a regular sized terminal. The user will be
+  able to change the sizing of the TUI to more easily display its content.
+
 ## [0.2.0] - 2026-11-22
 
 ### Added
