@@ -348,6 +348,7 @@ class Orchestrator:
                     self._handle_resolution(req)
             for req in self.gate.pending(run_id):
                 self._set_status(RunStatus.AWAITING_APPROVAL)
+                self.gate.announce_pending(req)
                 if not self._handle_resolution(self._wait(req)) and self.status is RunStatus.HALTED:
                     return
             if not self.graph.nodes:

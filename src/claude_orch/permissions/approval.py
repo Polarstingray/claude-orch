@@ -113,6 +113,15 @@ class ApprovalGate:
     def submit_for_approval(self, request: ApprovalRequest) -> ApprovalRequest:
         """Persist first, then publish (TUI + notifications pick it up)."""
         self.store.save_approval(request.to_record())
+        return self.announce_pending(request)
+
+    def announce_pending(self, request: ApprovalRequest) -> ApprovalRequest:
+        """Publish ApprovalRequested for an already-persisted request.
+
+        Used on resume: observers in this process (TUI, console, notifications)
+        only learn about approvals from this event, so a request carried over
+        from an earlier process must be announced again or nobody can answer it.
+        """
         self.bus.publish(ApprovalRequested(
             request.run_id, approval_id=request.approval_id, kind=request.kind.value,
             title=request.title, payload=request.payload,
